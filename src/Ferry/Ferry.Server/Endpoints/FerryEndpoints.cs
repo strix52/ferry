@@ -635,8 +635,23 @@ public sealed class FerryEndpoints
             ".css" => "text/css; charset=utf-8",
             ".svg" => "image/svg+xml",
             ".json" => "application/json; charset=utf-8",
+            ".png" => "image/png",
+            ".ico" => "image/x-icon",
+            ".ttf" => "font/ttf",
+            ".webmanifest" => "application/manifest+json",
+            ".txt" => "text/plain; charset=utf-8",
             _ => "application/octet-stream",
         };
+
+        var fileInfo = new FileInfo(combined);
+        var etag = $"\"{fileInfo.LastWriteTimeUtc.Ticks:x}-{fileInfo.Length:x}\"";
+        context.Response.Headers.CacheControl = "no-cache";
+        context.Response.Headers.ETag = etag;
+        if (context.Request.Headers.IfNoneMatch.ToString() == etag)
+        {
+            context.Response.StatusCode = 304;
+            return;
+        }
 
         context.Response.StatusCode = 200;
         context.Response.ContentType = contentType;
