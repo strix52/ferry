@@ -10,6 +10,10 @@ namespace Ferry;
 // Loopback needs no pairing token: the server bypasses auth for 127.0.0.1.
 public sealed partial class FerryClient : IDisposable
 {
+    // Text is capped at 1 MB, but JSON escaping can make a character six times
+    // longer. Anything past this is not a Ferry message.
+    internal const int MaxSocketMessageBytes = 16 * 1024 * 1024;
+
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
 
     public FerryClient(Action<string>? log = null, string? baseAddress = null)
@@ -83,15 +87,6 @@ public sealed partial class FerryClient : IDisposable
         using var net = await res.Content.ReadAsStreamAsync(ct);
         using var fs = File.Create(destPath);
         await net.CopyToAsync(fs, ct);
-    }
-
-    public void ExportTempFile(int id, string destPath)
-    {
-        using var res = _http.GetAsync($"/api/download/{id}").GetAwaiter().GetResult();
-        res.EnsureSuccessStatusCode();
-        using var net = res.Content.ReadAsStream();
-        using var fs = File.Create(destPath);
-        net.CopyTo(fs);
     }
 
     public async Task SendMessageAsync(string text, string senderId, string senderName, CancellationToken ct = default)
@@ -184,13 +179,19 @@ public sealed partial class FerryClient : IDisposable
         await _ws.ConnectAsync(new Uri($"{scheme}://{host}/ws?{query}"), ct);
         _log("ws connected");
         if (onConnected is not null) await onConnected();
-        var buffer = new byte[64 * 1024];
+        var reader = new WebSocketMessageReader(_ws, MaxSocketMessageBytes);
         while (!ct.IsCancellationRequested && _ws.State == WebSocketState.Open)
         {
-            var result = await _ws.ReceiveAsync(buffer, ct);
-            if (result.MessageType == WebSocketMessageType.Close) break;
-            if (result.MessageType != WebSocketMessageType.Text) continue;
-            var payload = Encoding.UTF8.GetString(buffer, 0, result.Count);
+            var (messageType, payload) = await reader.ReadAsync(ct);
+            if (messageType == WebSocketMessageType.Close) break;
+            if (messageType != WebSocketMessageType.Text) continue;
+            if (payload is null)
+            {
+                // Too long to read, but something did change.
+                _log("ws message over the size limit");
+                await onChanged();
+                continue;
+            }
             try
             {
                 using var doc = JsonDocument.Parse(payload);

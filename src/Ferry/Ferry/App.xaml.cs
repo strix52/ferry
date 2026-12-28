@@ -38,6 +38,7 @@ public partial class App : Application
     internal static bool ShouldStartInTray(IEnumerable<string> args) =>
         !args.Contains("--show-window", StringComparer.OrdinalIgnoreCase);
     private Ferry.Server.FerryServerInstance? _server;
+    private SingleInstance? _instance;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -47,6 +48,16 @@ public partial class App : Application
         FerryEndpoint.ResolveFromEnvironment();
 
         var port = FerryEndpoint.Port;
+        // Before anything that touches the port, the data or the tray.
+        _instance = SingleInstance.Acquire(port, showWindow: !StartInTray);
+        if (_instance is null)
+        {
+            Log($"already running on port {port}");
+            Shutdown();
+            return;
+        }
+        _ = Task.Run(() => SessionFiles.RemoveOldSessions(SessionFiles.DefaultRoot));
+
         var dataDir = FerryPaths.ResolveDataDirectory();
 
         var envPublicDir = Environment.GetEnvironmentVariable("FERRY_PUBLIC_DIR");
@@ -117,6 +128,7 @@ public partial class App : Application
         {
             window.Show();
         }
+        _instance.OnShowRequested(() => Dispatcher.BeginInvoke(window.ShowAndActivate));
     }
 
     public bool TryGetLocalFilePath(int messageId, out string path)
@@ -132,6 +144,9 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        // A launch from here on waits for the port instead of signalling a
+        // window that is about to disappear.
+        _instance?.StopListening();
         if (_server != null)
         {
             try
@@ -152,6 +167,7 @@ public partial class App : Application
         // SystemEvents holds the handler in a static list on a background
         // thread; leaving it hooked keeps the app object alive past shutdown.
         Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+        _instance?.Dispose();
         base.OnExit(e);
     }
 

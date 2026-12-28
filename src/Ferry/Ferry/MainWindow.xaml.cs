@@ -16,6 +16,7 @@ internal sealed record MainWindowLaunchOptions
     public string? DraftPath { get; init; }
     public string? LastReadPath { get; init; }
     public string? BaseAddress { get; init; }
+    public string? SessionFilesRoot { get; init; }
     public bool EnableTrayAndHotkeys { get; init; } = true;
     public bool EnableAutoBoot { get; init; } = true;
     public bool EnableDraftPersistence { get; init; } = true;
@@ -28,7 +29,8 @@ public partial class MainWindow : Window
     private readonly DeviceIdentity _device;
     private readonly ObservableCollection<object> _thread = new();
     private readonly CancellationTokenSource _cts = new();
-    private CancellationTokenSource? _transferCts;
+    private readonly TransferQueue _transfers;
+    private readonly SessionFiles _sessionFiles;
     private FerryClient _client = null!;
 
     private readonly System.Windows.Threading.DispatcherTimer _draftDebounce = new() { Interval = TimeSpan.FromMilliseconds(500) };
@@ -46,6 +48,7 @@ public partial class MainWindow : Window
     private SettingsWindow? _settingsWindow;
     private MediaWindow? _mediaWindow;
     private Point _dragStartPoint;
+    private volatile int _press;
     private FerryMessage? _dragCandidate;
     private IReadOnlyList<FerryMessage> _allMessages = Array.Empty<FerryMessage>();
     private string _filterTerm = string.Empty;
@@ -66,6 +69,8 @@ public partial class MainWindow : Window
         _enableAutoBoot = options.EnableAutoBoot;
         _enableDraftPersistence = options.EnableDraftPersistence;
         _enableChromeEffects = options.EnableChromeEffects;
+        _sessionFiles = new SessionFiles(options.SessionFilesRoot ?? SessionFiles.DefaultRoot);
+        _transfers = new TransferQueue(RunTransferAsync, UpdateTransferRow, OnTransferFinished, _cts.Token);
 
         InitializeComponent();
         if (_enableDraftPersistence)
@@ -138,6 +143,7 @@ public partial class MainWindow : Window
             _tray?.Dispose();
             _cts.Cancel();
             _client.Dispose();
+            _sessionFiles.Dispose();
         };
         Composer.TextChanged += (_, _) => SendButton.IsEnabled = !string.IsNullOrWhiteSpace(Composer.Text);
         SendButton.Click += async (_, _) => await SendAsync();
@@ -221,44 +227,18 @@ public partial class MainWindow : Window
             }
             if (e.Key == System.Windows.Input.Key.V &&
                 System.Windows.Input.Keyboard.Modifiers.HasFlag(System.Windows.Input.ModifierKeys.Control) &&
-                await PasteNonTextAsync())
+                await PasteNonTextAsync() is not null)
             {
                 e.Handled = true;
             }
         };
         AttachButton.Click += async (_, _) => await PickAndUploadAsync();
-        CancelTransferButton.Click += (_, _) => _transferCts?.Cancel();
-        RetryButton.Click += async (_, _) =>
+        CancelTransferButton.Click += (_, _) =>
         {
-            if (_failedUpload is not null) await UploadOneAsync(_failedUpload);
-            else if (_failedSave is { } save)
-            {
-                _failedSave = null;
-                RetryButton.Visibility = Visibility.Collapsed;
-                SetTransferProgress(0);
-                UploadRow.Visibility = Visibility.Visible;
-                UploadLabel.Text = "Retrying save…";
-                UploadQueueText.Visibility = Visibility.Collapsed;
-                using var transferCts = BeginTransfer();
-                var progress = new Progress<double>(SetTransferProgress);
-                try
-                {
-                    await _client.DownloadToAsync(save.Id, save.Path, progress, transferCts.Token);
-                    UploadRow.Visibility = Visibility.Collapsed;
-                }
-                catch (TaskCanceledException) when (transferCts.IsCancellationRequested && !_cts.IsCancellationRequested)
-                {
-                    UploadRow.Visibility = Visibility.Collapsed;
-                }
-                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
-                {
-                    _failedSave = save;
-                    UploadLabel.Text = "Couldn't save · Retry available";
-                    RetryButton.Visibility = Visibility.Visible;
-                }
-                finally { EndTransfer(transferCts); }
-            }
+            if (_transfers.Current is not null) _transfers.CancelCurrent();
+            else _transfers.DiscardFailed();
         };
+        RetryButton.Click += async (_, _) => await _transfers.RetryFailedAsync();
     }
 
     private void SetUpDraftPersistence()
@@ -427,6 +407,11 @@ public partial class MainWindow : Window
             Close();
             return;
         }
+        ShowAndActivate();
+    }
+
+    internal void ShowAndActivate()
+    {
         Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
@@ -460,15 +445,23 @@ public partial class MainWindow : Window
     {
         try
         {
-            if (await PasteNonTextAsync())
+            if (await PasteNonTextAsync() is { } outcomes)
             {
-                _tray?.Notify("Sent to Ferry", "The clipboard's files are on their way.");
+                if (_cts.IsCancellationRequested) return;
+                var (title, body) = TransferText.ClipboardResult(outcomes);
+                _tray?.Notify(title, body);
                 return;
             }
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
+        catch (System.Runtime.InteropServices.ExternalException)
         {
-            _tray?.Notify("Send failed", "Ferry could not reach the server on this laptop.");
+            _tray?.Notify("Send failed", "Ferry could not read the clipboard.");
+            return;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            App.Log($"clipboard image: {ex.Message}");
+            _tray?.Notify("Send failed", "Ferry could not save the clipboard's image.");
             return;
         }
 
@@ -908,6 +901,7 @@ public partial class MainWindow : Window
     private void ThreadList_PreviewMouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
         _dragStartPoint = e.GetPosition(this);
+        _press++;
         var item = ItemUnder(e.OriginalSource as DependencyObject);
         _dragCandidate = item?.DataContext as FerryMessage;
     }
@@ -924,42 +918,66 @@ public partial class MainWindow : Window
         {
             var candidate = _dragCandidate;
             _dragCandidate = null;
-            StartDragOut(candidate);
+            _ = StartDragOutAsync(candidate);
         }
     }
 
-    private void StartDragOut(FerryMessage m)
+    private async Task StartDragOutAsync(FerryMessage m)
     {
         if (m.Deleted) return;
 
+        // The copy can outlast the gesture. A newer press must not revive it.
+        var press = _press;
+        var button = SystemParameters.SwapButtons ? VK_RBUTTON : VK_LBUTTON;
+        bool StillDragging() => press == _press && GetAsyncKeyState(button) < 0;
+
+        // Otherwise the list selects every row the pointer crosses meanwhile.
+        ThreadList.ReleaseMouseCapture();
+
+        string? exportPath = null;
+        var dropped = false;
         try
         {
-            string exportPath;
             if (m.IsText)
             {
-                var filename = $"Ferry message {DateTimeOffset.FromUnixTimeMilliseconds(m.CreatedAt).ToLocalTime():yyyy-MM-dd-HH-mm}.txt";
-                exportPath = Path.Combine(Path.GetTempPath(), filename);
-                File.WriteAllText(exportPath, m.Text ?? "", Encoding.UTF8);
+                exportPath = _sessionFiles.NewPath(
+                    $"Ferry message {DateTimeOffset.FromUnixTimeMilliseconds(m.CreatedAt).ToLocalTime():yyyy-MM-dd-HH-mm}.txt");
+                await File.WriteAllTextAsync(exportPath, m.Text ?? "", Encoding.UTF8);
             }
             else
             {
-                var filename = m.Filename ?? "file";
-                exportPath = Path.Combine(Path.GetTempPath(), filename);
-                // Download directly to temp file synchronously for drag out
-                _client.ExportTempFile(m.Id, exportPath);
+                if (Application.Current is not App app || !app.TryGetLocalFilePath(m.Id, out var stored))
+                {
+                    FlashStatus("File unavailable.");
+                    return;
+                }
+                // A copy, not a hard link: the drop target may edit what it gets.
+                var copyPath = exportPath = _sessionFiles.NewPath(m.Filename);
+                if (!await Task.Run(() => SessionFiles.CopyAsync(stored, copyPath, StillDragging))) return;
             }
 
-            if (File.Exists(exportPath))
-            {
-                var data = new DataObject(DataFormats.FileDrop, new[] { exportPath });
-                DragDrop.DoDragDrop(ThreadList, data, DragDropEffects.Copy);
-            }
+            if (!StillDragging()) return;
+            var data = new DataObject(DataFormats.FileDrop, new[] { exportPath });
+            dropped = DragDrop.DoDragDrop(ThreadList, data, DragDropEffects.Copy) != DragDropEffects.None;
         }
         catch (Exception ex)
         {
             App.Log($"Drag out failed: {ex.Message}");
         }
+        finally
+        {
+            // A target can still be reading a dropped file, so that one stays
+            // until a later start cleans up this session.
+            if (!dropped && exportPath is not null) SessionFiles.Remove(exportPath);
+        }
     }
+
+    private const int VK_LBUTTON = 0x01;
+    private const int VK_RBUTTON = 0x02;
+
+    // The live state. WPF's own is only as fresh as the last input message.
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int key);
 
     private DateTime _statusHoldUntil;
 
@@ -1136,9 +1154,6 @@ public partial class MainWindow : Window
         }
     }
 
-    private string? _failedUpload;
-    private (int Id, string Path)? _failedSave;
-
     private void SetTransferProgress(double value)
     {
         UploadBar.Value = value;
@@ -1185,31 +1200,7 @@ public partial class MainWindow : Window
             InitialDirectory = FerryPaths.EnsureDownloadDirectory(),
         };
         if (dialog.ShowDialog() != true) return;
-        _failedUpload = null;
-        _failedSave = null;
-        RetryButton.Visibility = Visibility.Collapsed;
-        SetTransferProgress(0);
-        UploadRow.Visibility = Visibility.Visible;
-        UploadLabel.Text = $"Saving {m.Filename}…";
-        UploadQueueText.Visibility = Visibility.Collapsed;
-        using var transferCts = BeginTransfer();
-        var progress = new Progress<double>(SetTransferProgress);
-        try
-        {
-            await _client.DownloadToAsync(m.Id, dialog.FileName, progress, transferCts.Token);
-            UploadRow.Visibility = Visibility.Collapsed;
-        }
-        catch (TaskCanceledException) when (transferCts.IsCancellationRequested && !_cts.IsCancellationRequested)
-        {
-            UploadRow.Visibility = Visibility.Collapsed;
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
-        {
-            _failedSave = (m.Id, dialog.FileName);
-            UploadLabel.Text = $"Couldn't save {m.Filename} · Retry available";
-            RetryButton.Visibility = Visibility.Visible;
-        }
-        finally { EndTransfer(transferCts); }
+        await _transfers.EnqueueAsync([new SaveTransfer(m.Id, dialog.FileName)]);
     }
 
     private void CopyLocalPath(FerryMessage message)
@@ -1227,54 +1218,48 @@ public partial class MainWindow : Window
     {
         var dialog = new Microsoft.Win32.OpenFileDialog { Multiselect = true };
         if (dialog.ShowDialog() != true) return;
-        await UploadManyAsync(dialog.FileNames);
+        await UploadAsync(dialog.FileNames);
     }
 
-    private async Task UploadOneAsync(string path, int position = 1, int total = 1)
+    private Task<TransferOutcome[]> UploadAsync(IEnumerable<string> paths) =>
+        _transfers.EnqueueAsync(paths.Where(File.Exists).Select(path => new UploadTransfer(path)));
+
+    private Task RunTransferAsync(TransferItem item, CancellationToken ct)
     {
-        _failedUpload = null;
-        RetryButton.Visibility = Visibility.Collapsed;
         SetTransferProgress(0);
-        UploadRow.Visibility = Visibility.Visible;
-        UploadLabel.Text = $"Uploading {System.IO.Path.GetFileName(path)}…";
-        UploadQueueText.Text = total == 1
-            ? "1 transfer"
-            : $"{position} of {total} · {total - position} queued";
-        UploadQueueText.Visibility = Visibility.Visible;
-        using var transferCts = BeginTransfer();
-        var progress = new Progress<double>(SetTransferProgress);
-        try
+        // Reports are posted, so one can land after the next transfer starts.
+        var progress = new Progress<double>(value =>
         {
-            await _client.UploadFileAsync(path, _device.Id, _device.Name, progress, transferCts.Token);
-            UploadRow.Visibility = Visibility.Collapsed;
-            await RefreshAsync();
-        }
-        catch (TaskCanceledException) when (transferCts.IsCancellationRequested && !_cts.IsCancellationRequested)
-        {
-            UploadRow.Visibility = Visibility.Collapsed;
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
-        {
-            _failedUpload = path;
-            UploadLabel.Text = $"Couldn't send {System.IO.Path.GetFileName(path)} · Retry available";
-            RetryButton.Visibility = Visibility.Visible;
-        }
-        finally { EndTransfer(transferCts); }
+            if (ReferenceEquals(_transfers.Current, item)) SetTransferProgress(value);
+        });
+        return item is SaveTransfer save
+            ? _client.DownloadToAsync(save.MessageId, save.Path, progress, ct)
+            : _client.UploadFileAsync(item.Path, _device.Id, _device.Name, progress, ct);
     }
 
-    private CancellationTokenSource BeginTransfer()
+    private void OnTransferFinished(TransferItem item, TransferOutcome outcome)
     {
-        var transferCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-        _transferCts = transferCts;
-        CancelTransferButton.Visibility = Visibility.Visible;
-        return transferCts;
+        if (item is not UploadTransfer upload) return;
+        if (upload.DeleteAfter && outcome != TransferOutcome.Failed) SessionFiles.Remove(upload.Path);
+        if (outcome == TransferOutcome.Completed) _ = RefreshAsync();
     }
 
-    private void EndTransfer(CancellationTokenSource transferCts)
+    private void UpdateTransferRow()
     {
-        if (!ReferenceEquals(_transferCts, transferCts)) return;
-        _transferCts = null;
-        CancelTransferButton.Visibility = Visibility.Collapsed;
+        var current = _transfers.Current;
+        var failed = _transfers.Failed;
+        var idleWithFailures = current is null && failed.Count > 0;
+
+        UploadRow.Visibility = current is not null || idleWithFailures ? Visibility.Visible : Visibility.Collapsed;
+        CancelTransferButton.Visibility = UploadRow.Visibility;
+        RetryButton.Visibility = idleWithFailures ? Visibility.Visible : Visibility.Collapsed;
+
+        var queue = current is null ? null : TransferText.Queue(current, _transfers.Position, _transfers.Total);
+        UploadQueueText.Text = queue ?? "";
+        UploadQueueText.Visibility = queue is null ? Visibility.Collapsed : Visibility.Visible;
+
+        if (current is not null) UploadLabel.Text = TransferText.Active(current);
+        else if (idleWithFailures) UploadLabel.Text = TransferText.Failed(failed);
     }
 
     private void Window_DragOver(object sender, DragEventArgs e)
@@ -1292,17 +1277,7 @@ public partial class MainWindow : Window
         // duration of the event, and an async void handler let it die mid-await.
         if (e.Data.GetData(DataFormats.FileDrop) is not string[] paths) return;
         e.Handled = true;
-        _ = UploadManyAsync(paths);
-    }
-
-    private async Task UploadManyAsync(IReadOnlyList<string> paths)
-    {
-        var existing = paths.Where(File.Exists).ToList();
-        for (var index = 0; index < existing.Count; index++)
-        {
-            await UploadOneAsync(existing[index], index + 1, existing.Count);
-            if (_cts.IsCancellationRequested) break;
-        }
+        _ = UploadAsync(paths);
     }
 
     private void Thumb_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
@@ -1450,32 +1425,23 @@ public partial class MainWindow : Window
         return head + ".";
     }
 
-    // Returns true when the clipboard held files or an image that we consumed
-    // as uploads; plain text falls through to the TextBox default paste.
-    private async Task<bool> PasteNonTextAsync()
+    // The outcome of each upload when the clipboard held files or an image, or
+    // null when it did not; plain text falls through to the TextBox default paste.
+    private async Task<TransferOutcome[]?> PasteNonTextAsync()
     {
         if (Clipboard.ContainsFileDropList())
+            return await UploadAsync(Clipboard.GetFileDropList().Cast<string>().ToList());
+        if (!Clipboard.ContainsImage()) return null;
+        if (Clipboard.GetImage() is not { } image) return [];
+
+        var path = _sessionFiles.NewPath($"Ferry paste {DateTime.Now:yyyy-MM-dd-HH-mm-ss}.png");
+        using (var stream = File.Create(path))
         {
-            await UploadManyAsync(Clipboard.GetFileDropList().Cast<string>().ToList());
-            return true;
+            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(image));
+            encoder.Save(stream);
         }
-        if (Clipboard.ContainsImage())
-        {
-            var image = Clipboard.GetImage();
-            if (image is not null)
-            {
-                var path = Path.Combine(Path.GetTempPath(), $"Ferry paste {DateTime.Now:yyyy-MM-dd-HH-mm-ss}.png");
-                using (var stream = File.Create(path))
-                {
-                    var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
-                    encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(image));
-                    encoder.Save(stream);
-                }
-                await UploadOneAsync(path);
-            }
-            return true;
-        }
-        return false;
+        return await _transfers.EnqueueAsync([new UploadTransfer(path, DeleteAfter: true)]);
     }
 
     private void RenderPresence(IReadOnlyList<PresenceDevice> devices)
