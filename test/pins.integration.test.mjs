@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { after, before } from "node:test";
+import { promisify } from "node:util";
 
 const port = 18000 + Math.floor(Math.random() * 1000);
 const dataDir = await mkdtemp(path.join(os.tmpdir(), "ferry-pins-"));
@@ -42,8 +43,9 @@ before(async () => {
     cmd = "dotnet";
     args = [hostDll, "--port", String(port), "--data-dir", dataDir];
   } else {
+    await promisify(execFile)("dotnet", ["build", "src/Ferry/Ferry.ServerHost", "-c", "Release"]);
     cmd = "dotnet";
-    args = ["run", "--project", "src/Ferry/Ferry.ServerHost", "-c", "Release", "--", "--port", String(port), "--data-dir", dataDir];
+    args = [hostDll, "--port", String(port), "--data-dir", dataDir];
   }
   server = spawn(cmd, args, {
     cwd: process.cwd(),
@@ -55,7 +57,7 @@ before(async () => {
 });
 
 after(async () => {
-  if (server && !server.killed) {
+  if (server?.pid && server.exitCode === null && server.signalCode === null) {
     const exited = new Promise((resolve) => server.once("exit", resolve));
     server.kill();
     await exited;

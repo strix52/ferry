@@ -25,11 +25,12 @@
 // exercise the 401 path. Token rejection has to be checked from another host.
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdtemp, rm, readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { after, before } from "node:test";
+import { promisify } from "node:util";
 import { WebSocket } from "ws";
 
 const external = process.env.FERRY_CONFORMANCE_URL?.replace(/\/+$/, "");
@@ -113,10 +114,12 @@ before(async () => {
     return;
   }
   dataDir = await mkdtemp(path.join(os.tmpdir(), "ferry-conformance-"));
-  // Always ask dotnet to build the host. Preferring an existing binary made
-  // protocol changes look broken whenever that output happened to be stale.
+  // Build first so protocol changes can't be tested against a stale host.
+  // Launch the DLL directly so killing this child also stops its listener.
+  const project = "src/Ferry/Ferry.ServerHost";
+  await promisify(execFile)("dotnet", ["build", project, "-c", "Release"]);
   server = spawn("dotnet", [
-    "run", "--project", "src/Ferry/Ferry.ServerHost", "-c", "Release", "--",
+    `${project}/bin/Release/net10.0/Ferry.ServerHost.dll`,
     "--port", String(port), "--data-dir", dataDir,
   ], {
     cwd: process.cwd(),
@@ -128,7 +131,7 @@ before(async () => {
 });
 
 after(async () => {
-  if (server && !server.killed) {
+  if (server?.pid && server.exitCode === null && server.signalCode === null) {
     const exited = new Promise((r) => server.once("exit", r));
     server.kill();
     await exited;

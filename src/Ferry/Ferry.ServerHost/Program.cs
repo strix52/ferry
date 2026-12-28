@@ -8,6 +8,7 @@ if (int.TryParse(Environment.GetEnvironmentVariable("PORT"), out var envPort))
 
 var dataDir = Environment.GetEnvironmentVariable("FERRY_DATA_DIR") ?? Path.Combine(Directory.GetCurrentDirectory(), "data");
 var publicDir = Path.Combine(Directory.GetCurrentDirectory(), "public");
+var listenOnLan = false;
 
 for (var i = 0; i < args.Length; i++)
 {
@@ -26,11 +27,16 @@ for (var i = 0; i < args.Length; i++)
         publicDir = args[i + 1];
         i++;
     }
+    else if (args[i] == "--lan")
+    {
+        listenOnLan = true;
+    }
 }
 
 var config = new FerryServerConfig
 {
     Port = port,
+    ListenOnLan = listenOnLan,
     DataDir = dataDir,
     PublicDir = publicDir,
 };
@@ -43,7 +49,7 @@ Console.CancelKeyPress += (_, e) =>
 };
 
 await using var instance = await FerryServerInstance.StartAsync(config, cts.Token);
-Console.WriteLine($"Ferry.ServerHost running on port {port}");
+Console.WriteLine($"Ferry.ServerHost running on port {port} ({(config.ListenOnLan ? "LAN" : "localhost only")})");
 
 try
 {
