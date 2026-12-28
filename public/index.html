@@ -3,8 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#111614" media="(prefers-color-scheme: dark)" />
-  <meta name="theme-color" content="#F4F3EF" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#111614" />
   <title>Ferry</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <script>
@@ -14,6 +13,8 @@
         var p = localStorage.getItem("ferry_theme") || "system";
         var t = p === "system" ? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : p;
         document.documentElement.dataset.theme = t;
+        var m = document.querySelector('meta[name="theme-color"]');
+        if (m) m.setAttribute("content", t === "light" ? "#F4F3EF" : "#111614");
       } catch (e) {}
     })();
   </script>
@@ -195,7 +196,7 @@
           <div class="about-brand">
             <div class="brand-mark sm"><svg class="ico"><use href="#i-logo"/></svg></div>
             <div>
-              <div class="about-name">Ferry <span class="about-ver">v0.15.0</span></div>
+              <div class="about-name">Ferry <span class="about-ver">v0.17.0</span></div>
               <div class="about-tag">Local notes and files</div>
             </div>
           </div>

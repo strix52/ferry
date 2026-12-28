@@ -83,8 +83,50 @@ function dayLabel(ts) {
 function escapeHtml(s) {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
+function trimUrlTrailing(url) {
+  let end = url.length;
+  while (end > 0) {
+    const ch = url[end - 1];
+    if (".,;:!?'".includes(ch)) {
+      end--;
+      continue;
+    }
+    if (ch === ")" || ch === "]") {
+      const open = ch === ")" ? "(" : "[";
+      let opens = 0, closes = 0;
+      for (let i = 0; i < end; i++) {
+        if (url[i] === open) opens++;
+        else if (url[i] === ch) closes++;
+      }
+      if (closes > opens) {
+        end--;
+        continue;
+      }
+    }
+    break;
+  }
+  return url.slice(0, end);
+}
 function linkify(s) {
-  return escapeHtml(s).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+  const re = /https?:\/\/[^\s<>"]+/g;
+  let out = "";
+  let last = 0;
+  for (const m of s.matchAll(re)) {
+    const start = m.index;
+    const raw = m[0];
+    const url = trimUrlTrailing(raw);
+    out += escapeHtml(s.slice(last, start));
+    if (/^https?:\/\/.+/.test(url)) {
+      const safe = escapeHtml(url);
+      out += `<a href="${safe}" target="_blank" rel="noopener">${safe}</a>`;
+      last = start + url.length;
+    } else {
+      out += escapeHtml(raw);
+      last = start + raw.length;
+    }
+  }
+  out += escapeHtml(s.slice(last));
+  return out;
 }
 function icon(id, cls = "ico") { return `<svg class="${cls}"><use href="#${id}"/></svg>`; }
 function authQuery() { return authToken ? `token=${encodeURIComponent(authToken)}` : ""; }
@@ -134,12 +176,12 @@ function clearAuthRequired() {
   renderReminder();
 }
 
-const THUMBABLE = ["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "svg"];
+const THUMBABLE = ["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp"];
 function ext(name) { return (name.split(".").pop() || "").toLowerCase(); }
 function isThumbable(name) { return THUMBABLE.includes(ext(name)); }
 function fileIconId(name) {
   const e = ext(name);
-  if (THUMBABLE.includes(e) || ["heic", "heif"].includes(e)) return "i-image";
+  if (THUMBABLE.includes(e) || ["svg", "heic", "heif"].includes(e)) return "i-image";
   if (["mp4", "mov", "mkv", "webm", "avi", "m4v"].includes(e)) return "i-video";
   if (["mp3", "wav", "flac", "ogg", "m4a", "aac"].includes(e)) return "i-audio";
   if (["zip", "rar", "7z", "tar", "gz", "bz2"].includes(e)) return "i-archive";
@@ -832,12 +874,21 @@ function copyText(text, btn) {
   if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
   else fallbackCopy(text, done);
 }
-function fallbackCopy(text, done) {
+function execCopyFallback(text) {
   const ta = document.createElement("textarea");
-  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
-  document.body.appendChild(ta); ta.select();
-  try { document.execCommand("copy"); done(); } catch {}
+  ta.value = text;
+  ta.readOnly = true;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let copied = false;
+  try { copied = document.execCommand("copy") === true; } catch {}
   ta.remove();
+  return copied;
+}
+function fallbackCopy(text, done) {
+  if (execCopyFallback(text) && done) done();
 }
 function copyMessage(text, button) {
   const label = button.querySelector("span");
@@ -845,14 +896,7 @@ function copyMessage(text, button) {
     label.textContent = value;
     setTimeout(() => { label.textContent = "Copy"; }, 1400);
   };
-  const fallback = () => {
-    const ta = document.createElement("textarea");
-    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
-    document.body.appendChild(ta); ta.select();
-    const copied = document.execCommand("copy");
-    ta.remove();
-    show(copied ? "Copied" : "Copy failed");
-  };
+  const fallback = () => show(execCopyFallback(text) ? "Copied" : "Copy failed");
   if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(() => show("Copied")).catch(fallback);
   else fallback();
 }
@@ -1268,10 +1312,21 @@ $("#pinnedStrip").addEventListener("click", (e) => {
 function openLightbox(src, alt) {
   const lb = document.createElement("div");
   lb.id = "lightbox";
-  lb.innerHTML = `<button class="lb-close" aria-label="Close">${icon("i-close")}</button><img src="${src}" alt="${alt || ""}" />`;
-  const close = () => lb.remove();
+  const closeBtn = document.createElement("button");
+  closeBtn.className = "lb-close";
+  closeBtn.setAttribute("aria-label", "Close");
+  closeBtn.innerHTML = icon("i-close");
+  const img = document.createElement("img");
+  img.src = src;
+  img.alt = alt || "";
+  lb.append(closeBtn, img);
+  const esc = (e) => { if (e.key === "Escape") close(); };
+  const close = () => {
+    document.removeEventListener("keydown", esc);
+    lb.remove();
+  };
   lb.addEventListener("click", (e) => { if (e.target === lb || e.target.closest(".lb-close")) close(); });
-  document.addEventListener("keydown", function esc(e) { if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
+  document.addEventListener("keydown", esc);
   document.body.appendChild(lb);
 }
 
