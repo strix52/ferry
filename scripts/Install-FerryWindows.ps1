@@ -76,29 +76,56 @@ try {
   $launchCommand = "`"$InstalledExe`" --minimized"
   Set-ItemProperty -Path $RunKey -Name "Ferry" -Value $launchCommand
 
-  # Firewall rule (F7)
+  # Firewall rule (F7). Home Wi-Fi can be Private or Public, so the rule covers
+  # both. Reading rules needs no elevation; only changing them does.
   $ruleName = "Ferry"
-  $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-  if ($isAdmin) {
-    try {
-      $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Where-Object {
-        ($_ | Get-NetFirewallApplicationFilter).Program -eq $InstalledExe
-      }
-      if (-not $existing) {
-        New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -Program $InstalledExe -Profile Public -Description "Allow inbound Ferry connections from phone" | Out-Null
-        Write-Host "Added firewall inbound allow rule for $InstalledExe (Public profile)."
-      } else {
-        Write-Host "Firewall rule for $InstalledExe already present."
-      }
-    } catch {
-      Write-Warning "Failed to set firewall rule: $($_.Exception.Message)"
-      Write-Host "Please run the following command in an elevated PowerShell prompt:"
-      Write-Host "New-NetFirewallRule -DisplayName `"$ruleName`" -Direction Inbound -Action Allow -Protocol TCP -Program `"$InstalledExe`" -Profile Public"
+  $newRuleArgs = @{
+    DisplayName = $ruleName
+    Direction = "Inbound"
+    Action = "Allow"
+    Protocol = "TCP"
+    Program = $InstalledExe
+    Profile = @("Private", "Public")
+    Description = "Allow inbound Ferry connections from phone"
+  }
+  $newRuleCommand = "New-NetFirewallRule -DisplayName `"$ruleName`" -Direction Inbound -Action Allow -Protocol TCP -Program `"$InstalledExe`" -Profile Private,Public"
+  $manualCommands = @($newRuleCommand)
+  try {
+    $existing = @(Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Where-Object {
+      $_.Direction -eq "Inbound" -and $_.Action -eq "Allow" -and
+      ($_ | Get-NetFirewallApplicationFilter).Program -eq $InstalledExe -and
+      ($_ | Get-NetFirewallPortFilter).Protocol -in @("TCP", "Any")
+    })
+    # Profile is a set of flags: 0 is Any, 1 Domain, 2 Private, 4 Public.
+    $narrow = @($existing | Where-Object { [int]$_.Profile -ne 0 -and ([int]$_.Profile -band 6) -ne 6 } | ForEach-Object {
+      $profiles = @("Private", "Public")
+      if ([int]$_.Profile -band 1) { $profiles = @("Domain") + $profiles }
+      [pscustomobject]@{ Name = $_.Name; Profiles = $profiles }
+    })
+    if ($existing.Count -gt 0) {
+      $manualCommands = @($narrow | ForEach-Object {
+        "Set-NetFirewallRule -Name `"$($_.Name)`" -Profile $($_.Profiles -join ',')"
+      })
     }
-  } else {
-    Write-Warning "Setting firewall rule requires elevation."
-    Write-Host "To allow inbound connections from your phone, run this in an elevated PowerShell prompt:"
-    Write-Host "New-NetFirewallRule -DisplayName `"$ruleName`" -Direction Inbound -Action Allow -Protocol TCP -Program `"$InstalledExe`" -Profile Public"
+
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($manualCommands.Count -eq 0) {
+      Write-Host "Firewall rule for $InstalledExe already present."
+    } elseif (-not $isAdmin) {
+      Write-Warning "Setting firewall rule requires elevation."
+      Write-Host "To allow inbound connections from your phone, run this in an elevated PowerShell prompt:"
+      $manualCommands | ForEach-Object { Write-Host $_ }
+    } elseif ($existing.Count -eq 0) {
+      New-NetFirewallRule @newRuleArgs | Out-Null
+      Write-Host "Added firewall inbound allow rule for $InstalledExe (Private and Public profiles)."
+    } else {
+      $narrow | ForEach-Object { Set-NetFirewallRule -Name $_.Name -Profile $_.Profiles }
+      Write-Host "Updated firewall rule for $InstalledExe to cover Private and Public profiles."
+    }
+  } catch {
+    Write-Warning "Failed to set firewall rule: $($_.Exception.Message)"
+    Write-Host "Please run the following in an elevated PowerShell prompt:"
+    $manualCommands | ForEach-Object { Write-Host $_ }
   }
 
   Write-Host ""
