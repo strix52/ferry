@@ -199,21 +199,19 @@ function scrollToNewOrBottom(smooth = false) {
   else scrollDown();
 }
 function captureScrollAnchor() {
-  const areaTop = scrollArea.getBoundingClientRect().top;
+  const top = scrollArea.scrollTop;
   for (const row of thread.querySelectorAll(".msg")) {
-    const rect = row.getBoundingClientRect();
-    if (rect.bottom > areaTop) {
-      return { id: row.dataset.id, offset: rect.top - areaTop, scrollTop: scrollArea.scrollTop };
+    if (row.offsetTop + row.offsetHeight > top) {
+      return { id: row.dataset.id, offset: row.offsetTop - top, scrollTop: top };
     }
   }
-  return { id: null, offset: 0, scrollTop: scrollArea.scrollTop };
+  return { id: null, offset: 0, scrollTop: top };
 }
 function restoreScrollAnchor(anchor) {
   if (anchor && anchor.id) {
     const row = thread.querySelector(`.msg[data-id="${anchor.id}"]`);
     if (row) {
-      const areaTop = scrollArea.getBoundingClientRect().top;
-      scrollArea.scrollTop += (row.getBoundingClientRect().top - areaTop) - anchor.offset;
+      scrollArea.scrollTop = Math.max(0, row.offsetTop - anchor.offset);
       return;
     }
   }
