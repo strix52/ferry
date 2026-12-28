@@ -53,6 +53,8 @@ let filterDebounceTimer = null;
 let savedScrollTop = 0;
 let isFiltering = false;
 let hasLoadedHistory = false;
+let sendInFlight = false;
+const pendingSentIds = new Map();
 
 // ---- helpers ----
 function fmtBytes(n) {
@@ -153,14 +155,50 @@ function renderUnread() {
   badge.classList.toggle("hidden", count === 0);
   badge.textContent = count ? `${count} new` : "";
 }
+function saveDraftNow() {
+  clearTimeout(draftTimer);
+  draftTimer = null;
+  if (input.value) localStorage.setItem(DRAFT_KEY, input.value);
+  else localStorage.removeItem(DRAFT_KEY);
+}
 function saveDraftSoon() {
   clearTimeout(draftTimer);
-  draftTimer = setTimeout(() => {
-    if (input.value) localStorage.setItem(DRAFT_KEY, input.value);
-    else localStorage.removeItem(DRAFT_KEY);
-  }, 300);
+  draftTimer = setTimeout(saveDraftNow, 300);
 }
-function clearDraft() { clearTimeout(draftTimer); localStorage.removeItem(DRAFT_KEY); }
+function clearDraft() { clearTimeout(draftTimer); draftTimer = null; localStorage.removeItem(DRAFT_KEY); }
+function showComposerError(msg) {
+  const el = $("#composerError");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.remove("hidden");
+}
+function clearComposerError() {
+  const el = $("#composerError");
+  if (!el) return;
+  el.textContent = "";
+  el.classList.add("hidden");
+}
+function resolveSentMessage(id) {
+  const numId = Number(id);
+  const timer = pendingSentIds.get(numId);
+  if (timer) {
+    clearTimeout(timer);
+    pendingSentIds.delete(numId);
+  }
+}
+function watchSentMessage(id) {
+  const numId = Number(id);
+  if (!Number.isFinite(numId)) return;
+  if (cachedMessages.some((m) => m.id === numId)) return;
+  resolveSentMessage(numId);
+  const timer = setTimeout(() => {
+    pendingSentIds.delete(numId);
+    if (!cachedMessages.some((m) => m.id === numId)) {
+      loadHistory().catch(() => {});
+    }
+  }, 1500);
+  pendingSentIds.set(numId, timer);
+}
 function markReadAtBottom() {
   if (filterTerm || document.visibilityState !== "visible") return;
   if (!atBottom()) return;
@@ -234,7 +272,7 @@ function startExportDrag(e, m) {
 function actionsHtml(m) {
   if (isLocalhost) {
     return `
-      <button class="act btn-open" data-id="${m.id}">${icon("i-open", "ico ico-sm")} Open</button>
+      <button class="act btn-open" data-id="${m.id}">${icon("i-open", "ico ico-sm")} <span>Open</span></button>
       <button class="act btn-reveal" data-id="${m.id}" title="Show in folder">${icon("i-folder", "ico ico-sm")} Folder</button>
       ${pinActionHtml(m)}
       <a class="act icon-only dl" href="${withAuth(`/api/download/${m.id}`)}" download title="Download">${icon("i-download", "ico ico-sm")}</a>`;
@@ -242,7 +280,7 @@ function actionsHtml(m) {
   return `
     <a class="act primary dl" href="${withAuth(`/api/download/${m.id}`)}" download>${icon("i-download", "ico ico-sm")} Download</a>
     ${pinActionHtml(m)}
-    <button class="act btn-open" data-id="${m.id}" title="Open on laptop">${icon("i-open", "ico ico-sm")} Open on laptop</button>`;
+    <button class="act btn-open" data-id="${m.id}" title="Open on laptop">${icon("i-open", "ico ico-sm")} <span>Open on laptop</span></button>`;
 }
 function buildNode(m, prev) {
   const mine = m.senderId === device.id;
@@ -323,6 +361,7 @@ function visibleMessages() {
     (m.filename || "").toLowerCase().includes(t));
 }
 function addMessage(m) {
+  resolveSentMessage(m.id);
   const i = cachedMessages.findIndex((x) => x.id === m.id);
   if (i >= 0) cachedMessages[i] = m; else cachedMessages.push(m);
 
@@ -387,6 +426,7 @@ async function loadHistory() {
   const wasAtBottom = firstLoad || atBottom();
   const anchor = firstLoad || wasAtBottom ? null : captureScrollAnchor();
   cachedMessages = msgs;
+  for (const m of cachedMessages) resolveSentMessage(m.id);
   const latest = latestMessageId();
   if (lastReadId > latest) { lastReadId = 0; localStorage.setItem(READ_KEY, "0"); }
   if (!lastReadId && latest) { lastReadId = latest; localStorage.setItem(READ_KEY, String(latest)); }
@@ -407,15 +447,41 @@ async function loadPins() { applyPins(await apiJson("/api/pins")); }
 
 // ---- sending ----
 async function sendText() {
-  const text = input.value.trim();
+  if (sendInFlight) return;
+  const rawSent = input.value;
+  const text = rawSent.trim();
   if (!text) return;
-  await apiFetch("/api/messages", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, senderId: device.id, senderName: device.name }),
-  });
-  input.value = "";
-  clearDraft();
-  autoGrow();
+
+  sendInFlight = true;
+  clearComposerError();
+  updateSendState();
+  try {
+    const res = await apiFetch("/api/messages", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, senderId: device.id, senderName: device.name }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    let data = null;
+    try { data = await res.json(); } catch {}
+    if (input.value === rawSent) {
+      input.value = "";
+      clearDraft();
+    } else if (input.value.startsWith(rawSent)) {
+      input.value = input.value.slice(rawSent.length);
+      saveDraftNow();
+    } else {
+      saveDraftNow();
+    }
+    autoGrow();
+    if (data && data.id != null) watchSentMessage(data.id);
+  } catch (err) {
+    showComposerError(err && err.message === "pairing required"
+      ? "Pairing required. Scan QR on laptop."
+      : "Could not send message. Try again.");
+  } finally {
+    sendInFlight = false;
+    updateSendState();
+  }
 }
 async function uploadFiles(files) {
   if (!files.length) return;
@@ -526,7 +592,17 @@ function processUploadQueue() {
     renderUploadQueue();
     processUploadQueue();
   };
-  xhr.onload = () => finish(xhr.status >= 200 && xhr.status < 300 ? "" : `Upload failed (${xhr.status})`);
+  xhr.onload = () => {
+    if (xhr.status >= 200 && xhr.status < 300) {
+      try {
+        const data = JSON.parse(xhr.responseText || "{}");
+        if (data && data.id != null) watchSentMessage(data.id);
+      } catch {}
+      finish("");
+    } else {
+      finish(`Upload failed (${xhr.status})`);
+    }
+  };
   xhr.onerror = () => finish("Network error");
   xhr.onabort = () => finish("Cancelled");
   xhr.send(entry.file);
@@ -895,16 +971,16 @@ function connectWS() {
 
 // ---- input UX ----
 function updateSendState() {
-  const hasText = !!input.value.trim();
-  sendBtn.disabled = !hasText;
-  sendBtn.setAttribute("aria-disabled", String(!hasText));
+  const canSend = !sendInFlight && !!input.value.trim();
+  sendBtn.disabled = !canSend;
+  sendBtn.setAttribute("aria-disabled", String(!canSend));
 }
 function autoGrow() {
   input.style.height = "auto";
   input.style.height = Math.min(input.scrollHeight, 120) + "px";
   updateSendState();
 }
-input.addEventListener("input", () => { autoGrow(); saveDraftSoon(); updateSendState(); });
+input.addEventListener("input", () => { clearComposerError(); autoGrow(); saveDraftSoon(); updateSendState(); });
 input.addEventListener("keydown", (e) => {
   if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
   // Phone keyboards can emit Enter when confirming a paste. Keep the pasted text editable;
@@ -1020,6 +1096,33 @@ function commitDeviceName() {
 $("#deviceNameInput").addEventListener("change", commitDeviceName);
 $("#deviceNameInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { commitDeviceName(); e.target.blur(); } });
 
+async function openOnLaptop(button) {
+  if (button.disabled) return;
+  const label = button.querySelector("span");
+  const defaultLabel = isLocalhost ? "Open" : "Open on laptop";
+  const show = (text, cls) => {
+    clearTimeout(button._feedbackTimer);
+    button.classList.remove("done", "err");
+    if (cls) button.classList.add(cls);
+    if (label) label.textContent = text;
+    button._feedbackTimer = setTimeout(() => {
+      button.classList.remove("done", "err");
+      if (label) label.textContent = defaultLabel;
+    }, 2000);
+  };
+  button.disabled = true;
+  if (label) label.textContent = "Opening...";
+  try {
+    const res = await apiFetch(`/api/open/${button.dataset.id}`, { method: "POST" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    show(isLocalhost ? "Opened" : "Opened on laptop", "done");
+  } catch (err) {
+    show(err && err.message === "pairing required" ? "Pair required" : "Open failed", "err");
+  } finally {
+    button.disabled = false;
+  }
+}
+
 // thread click delegation (OS actions + lightbox)
 thread.addEventListener("click", (e) => {
   const open = e.target.closest(".btn-open");
@@ -1027,7 +1130,7 @@ thread.addEventListener("click", (e) => {
   const thumb = e.target.closest(".thumb-wrap");
   const pin = e.target.closest(".btn-pin");
   const copy = e.target.closest(".btn-copy");
-  if (open) { e.preventDefault(); apiFetch(`/api/open/${open.dataset.id}`, { method: "POST" }).catch(() => {}); }
+  if (open) { e.preventDefault(); openOnLaptop(open); }
   else if (reveal) { e.preventDefault(); apiFetch(`/api/reveal/${reveal.dataset.id}`, { method: "POST" }).catch(() => {}); }
   else if (copy) { e.preventDefault(); const message = cachedMessages.find((m) => m.id === Number(copy.dataset.id)); if (message) copyMessage(message.text || "", copy); }
   else if (pin) { e.preventDefault(); setPinned(pin.dataset.id, pin.dataset.pinned !== "true").catch(() => {}); }
@@ -1182,10 +1285,12 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
     hiddenSince = Date.now();
+    saveDraftNow();
     return;
   }
   ensureConnected();
 });
+window.addEventListener("pagehide", saveDraftNow);
 window.addEventListener("pageshow", ensureConnected);
 wireCleanup();
 

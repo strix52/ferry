@@ -488,6 +488,8 @@ body {
 }
 .act.primary .ico { color: var(--accent-ink); }
 .act.icon-only { width: 33px; padding: 0; }
+.act.done { color: var(--good); border-color: color-mix(in srgb, var(--good) 35%, transparent); }
+.act.err { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, transparent); }
 
 /* removed file */
 .card.gone { opacity: 0.6; }
@@ -536,6 +538,14 @@ body {
   border-top: 1px solid var(--line);
   background: var(--bar);
   position: relative; z-index: 40;
+}
+.composer-error {
+  max-width: 860px;
+  margin: 0 auto 6px;
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--danger);
 }
 #uploadQueue {
   flex: none;
