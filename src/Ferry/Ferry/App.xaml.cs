@@ -56,6 +56,7 @@ public partial class App : Application
             Shutdown();
             return;
         }
+        _ = Task.Run(() => SessionFiles.RemoveOldSessions(SessionFiles.DefaultRoot));
 
         var dataDir = FerryPaths.ResolveDataDirectory();
 
