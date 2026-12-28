@@ -45,7 +45,9 @@ public sealed class FerryEndpoints
         // 1. WebSocket upgrade check
         if (context.WebSockets.IsWebSocketRequest)
         {
-            if (context.Request.Path != "/ws" || !_auth.IsAuthorized(context))
+            var tokenConfig = FerryAuth.CanBypassToken(context) ? null : _auth.Config;
+            if (context.Request.Path != "/ws" ||
+                (tokenConfig != null && !FerryAuth.HasValidToken(context.Request, tokenConfig)))
             {
                 context.Abort();
                 return;
@@ -54,7 +56,7 @@ public sealed class FerryEndpoints
             var ws = await context.WebSockets.AcceptWebSocketAsync();
             var qSenderId = context.Request.Query["senderId"].FirstOrDefault();
             var qSenderName = context.Request.Query["senderName"].FirstOrDefault();
-            await _hub.HandleWebSocketAsync(ws, qSenderId, qSenderName, context.RequestAborted);
+            await _hub.HandleWebSocketAsync(ws, qSenderId, qSenderName, tokenConfig, context.RequestAborted);
             return;
         }
 
@@ -66,8 +68,9 @@ public sealed class FerryEndpoints
             // 2. Discovery
             if (method == "GET" && path == "/api/info")
             {
-                var isAuth = _auth.IsAuthorized(context);
-                var info = _auth.GetPublicInfo(_config.Port, isAuth);
+                var config = _auth.Config;
+                var isAuth = FerryAuth.CanBypassToken(context) || FerryAuth.HasValidToken(context.Request, config);
+                var info = FerryAuth.GetPublicInfo(_config.Port, isAuth, config);
                 await SendJsonAsync(context, 200, info);
                 return;
             }
@@ -75,10 +78,9 @@ public sealed class FerryEndpoints
             // 3. Rotate auth token
             if (method == "POST" && path == "/api/auth/rotate")
             {
-                if (!RequireAuth(context)) return;
-                _auth.RotateToken();
-                _hub.Broadcast(new { type = "auth", action = "rotated" });
-                var fullInfo = _auth.GetPublicInfo(_config.Port, true);
+                if (!await RequireAuthAsync(context)) return;
+                var config = _hub.RotateToken();
+                var fullInfo = FerryAuth.GetPublicInfo(_config.Port, true, config);
                 await SendJsonAsync(context, 200, new { ok = true, auth = fullInfo.Auth, info = fullInfo });
                 return;
             }
@@ -86,7 +88,7 @@ public sealed class FerryEndpoints
             // 4. Messages
             if (method == "GET" && path == "/api/messages")
             {
-                if (!RequireAuth(context)) return;
+                if (!await RequireAuthAsync(context)) return;
                 var list = _db.ListMessages().Select(m => m.ToDto()).ToList();
                 await SendJsonAsync(context, 200, list);
                 return;
@@ -94,14 +96,14 @@ public sealed class FerryEndpoints
 
             if (method == "GET" && path == "/api/presence")
             {
-                if (!RequireAuth(context)) return;
+                if (!await RequireAuthAsync(context)) return;
                 await SendJsonAsync(context, 200, new { presence = _hub.GetPresenceList() });
                 return;
             }
 
             if (method == "POST" && path == "/api/messages")
             {
-                if (!RequireAuth(context)) return;
+                if (!await RequireAuthAsync(context)) return;
                 using var doc = await JsonDocument.ParseAsync(context.Request.Body);
                 var root = doc.RootElement;
 
@@ -136,7 +138,7 @@ public sealed class FerryEndpoints
             // 5. Pins
             if (method == "GET" && path == "/api/pins")
             {
-                if (!RequireAuth(context)) return;
+                if (!await RequireAuthAsync(context)) return;
                 var pins = _db.ListPins().Select(m => m.ToDto()).ToList();
                 await SendJsonAsync(context, 200, pins);
                 return;
@@ -146,10 +148,9 @@ public sealed class FerryEndpoints
             var pinMatch = Regex.Match(path, @"^/api/messages/(\d+)/pin$");
             if (method == "PUT" && pinMatch.Success)
             {
-                if (!RequireAuth(context)) return;
+                if (!await RequireAuthAsync(context)) return;
                 var id = long.Parse(pinMatch.Groups[1].Value);
-                var row = _db.GetMessage(id);
-                if (row == null)
+                if (_db.GetMessage(id) == null)
                 {
                     await SendErrorAsync(context, 404, "not found");
                     return;
@@ -158,21 +159,14 @@ public sealed class FerryEndpoints
                 using var doc = await JsonDocument.ParseAsync(context.Request.Body);
                 var pinned = doc.RootElement.TryGetProperty("pinned", out var pProp) && pProp.GetBoolean();
 
-                if (pinned)
+                var pins = _db.SetPin(id, pinned, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                if (pins == null)
                 {
-                    if (row.PinnedAt == null && _db.ListPins().Count >= 5)
-                    {
-                        _db.ClearOldestPin();
-                    }
-                    var nextPinnedAt = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), (_db.GetMaxPinnedAt() ?? 0) + 1);
-                    _db.SetPinnedAt(id, nextPinnedAt);
-                }
-                else
-                {
-                    _db.ClearPinnedAt(id);
+                    await SendErrorAsync(context, 404, "not found");
+                    return;
                 }
 
-                var updatedPins = _db.ListPins().Select(m => m.ToDto()).ToList();
+                var updatedPins = pins.Select(m => m.ToDto()).ToList();
                 _hub.Broadcast(new { type = "pins", pins = updatedPins });
                 await SendJsonAsync(context, 200, new { ok = true, pins = updatedPins });
                 return;
@@ -181,7 +175,7 @@ public sealed class FerryEndpoints
             // 6. Storage stats
             if (method == "GET" && path == "/api/storage")
             {
-                if (!RequireAuth(context)) return;
+                if (!await RequireAuthAsync(context)) return;
                 var stats = _db.GetStorageStats(_storageLimitBytes);
                 await SendJsonAsync(context, 200, stats);
                 return;
@@ -190,7 +184,7 @@ public sealed class FerryEndpoints
             // 7. Upload
             if (method == "POST" && path == "/api/upload")
             {
-                if (!RequireAuth(context)) return;
+                if (!await RequireAuthAsync(context)) return;
                 var bodySizeFeature = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
                 if (bodySizeFeature is { IsReadOnly: false })
                 {
@@ -213,11 +207,27 @@ public sealed class FerryEndpoints
 
                 try
                 {
-                    await using var fs = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                    await context.Request.Body.CopyToAsync(fs, context.RequestAborted);
-                    var bytes = fs.Length;
+                    var created = false;
+                    var committed = false;
+                    FerryMessageRecord row;
+                    try
+                    {
+                        long bytes;
+                        await using (var fs = new FileStream(destPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        {
+                            created = true;
+                            await context.Request.Body.CopyToAsync(fs, context.RequestAborted);
+                            bytes = fs.Length;
+                        }
+                        context.RequestAborted.ThrowIfCancellationRequested();
+                        row = _db.InsertFileMessage(senderId, senderName, safeName, storedName, bytes, now);
+                        committed = true;
+                    }
+                    finally
+                    {
+                        if (created && !committed) File.Delete(destPath);
+                    }
 
-                    var row = _db.InsertFileMessage(senderId, senderName, safeName, storedName, bytes, now);
                     var dto = row.ToDto();
                     _hub.Broadcast(new { type = "message", message = dto });
                     _hub.Broadcast(new { type = "storage", storage = _db.GetStorageStats(_storageLimitBytes) });
@@ -233,7 +243,7 @@ public sealed class FerryEndpoints
             // 8. Download
             if (method == "GET" && path.StartsWith("/api/download/"))
             {
-                if (!RequireAuth(context)) return;
+                if (!await RequireAuthAsync(context)) return;
                 var seg = path["/api/download/".Length..];
                 if (!long.TryParse(seg, out var id))
                 {
@@ -315,7 +325,7 @@ public sealed class FerryEndpoints
             // 9. Export message
             if (method == "GET" && path.StartsWith("/api/export-message/"))
             {
-                if (!RequireAuth(context)) return;
+                if (!await RequireAuthAsync(context)) return;
                 var seg = path["/api/export-message/".Length..];
                 if (!long.TryParse(seg, out var id))
                 {
@@ -345,7 +355,7 @@ public sealed class FerryEndpoints
             // 10. Open
             if (method == "POST" && path.StartsWith("/api/open/"))
             {
-                if (!RequireAuth(context)) return;
+                if (!await RequireAuthAsync(context)) return;
                 var seg = path["/api/open/".Length..];
                 if (!long.TryParse(seg, out var id))
                 {
@@ -371,10 +381,8 @@ public sealed class FerryEndpoints
                 {
                     Process.Start(new ProcessStartInfo
                     {
-                        FileName = "cmd.exe",
-                        Arguments = $"/c start \"\" \"{filePath}\"",
-                        CreateNoWindow = true,
-                        UseShellExecute = false
+                        FileName = filePath,
+                        UseShellExecute = true
                     });
                 }
                 catch (Exception ex)
@@ -389,7 +397,7 @@ public sealed class FerryEndpoints
             // 11. Reveal
             if (method == "POST" && path.StartsWith("/api/reveal/"))
             {
-                if (!RequireAuth(context)) return;
+                if (!await RequireAuthAsync(context)) return;
                 var seg = path["/api/reveal/".Length..];
                 if (!long.TryParse(seg, out var id))
                 {
@@ -433,7 +441,7 @@ public sealed class FerryEndpoints
             // 12. Delete
             if (method == "DELETE" && path == "/api/messages")
             {
-                if (!RequireAuth(context)) return;
+                if (!await RequireAuthAsync(context)) return;
                 using var doc = await JsonDocument.ParseAsync(context.Request.Body);
                 if (!doc.RootElement.TryGetProperty("ids", out var idsProp) || idsProp.ValueKind != JsonValueKind.Array)
                 {
@@ -492,7 +500,7 @@ public sealed class FerryEndpoints
             // 13. Cleanup
             if (method == "POST" && path == "/api/cleanup")
             {
-                if (!RequireAuth(context)) return;
+                if (!await RequireAuthAsync(context)) return;
                 using var doc = await JsonDocument.ParseAsync(context.Request.Body);
                 double days;
                 if (doc.RootElement.TryGetProperty("days", out var daysProp))
@@ -546,7 +554,7 @@ public sealed class FerryEndpoints
         }
     }
 
-    private bool RequireAuth(HttpContext context)
+    private async Task<bool> RequireAuthAsync(HttpContext context)
     {
         if (_auth.IsAuthorized(context))
         {
@@ -555,7 +563,7 @@ public sealed class FerryEndpoints
 
         context.Response.StatusCode = 401;
         context.Response.ContentType = "application/json; charset=utf-8";
-        _ = context.Response.WriteAsync("{\"error\":\"pairing required\"}");
+        await context.Response.WriteAsync("{\"error\":\"pairing required\"}");
         return false;
     }
 

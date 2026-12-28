@@ -1,8 +1,8 @@
-using System.Collections.Concurrent;
 using System.Net.WebSockets;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading.Channels;
+using Ferry.Server.Auth;
 
 namespace Ferry.Server.WebSockets;
 
@@ -11,138 +11,217 @@ public sealed record PresenceDeviceDto(
     [property: JsonPropertyName("name")] string Name
 );
 
-public sealed class FerryWebSocketHub : IAsyncDisposable
+public sealed class FerryWebSocketHub(FerryAuth auth) : IAsyncDisposable
 {
-    private sealed class ClientInfo
-    {
-        public string SenderId { get; set; } = "unknown";
-        public string SenderName { get; set; } = "Device";
-    }
-
-    private readonly ConcurrentDictionary<WebSocket, ClientInfo> _clients = new();
-    private readonly JsonSerializerOptions _jsonOptions = new()
+    private const int QueueCapacity = 64;
+    private static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(10);
+    private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
     };
 
-    public async Task HandleWebSocketAsync(WebSocket webSocket, string? senderId, string? senderName, CancellationToken ct)
+    private readonly record struct Frame(byte[] Bytes, bool CloseAfterSend = false);
+
+    private sealed class Client(string id, string name, bool usesToken, CancellationToken ct)
+    {
+        public PresenceDeviceDto Device { get; } = new(id, name);
+        public bool UsesToken { get; } = usesToken;
+        public Channel<Frame> Outgoing { get; } = Channel.CreateBounded<Frame>(new BoundedChannelOptions(QueueCapacity)
+        {
+            SingleReader = true,
+        });
+        public CancellationTokenSource Stop { get; } = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        public TaskCompletionSource Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task? StopTask { get; set; }
+        public bool Closing { get; set; }
+    }
+
+    private readonly object _lock = new();
+    private readonly object _rotationLock = new();
+    private readonly List<Client> _clients = [];
+    private bool _disposed;
+
+    internal async Task HandleWebSocketAsync(
+        WebSocket socket, string? senderId, string? senderName, AuthConfig? tokenConfig, CancellationToken ct)
     {
         var id = string.IsNullOrEmpty(senderId) ? "unknown" : senderId;
-        if (id.Length > 64) id = id[..64];
-
         var name = string.IsNullOrEmpty(senderName) ? "Device" : senderName;
-        if (name.Length > 40) name = name[..40];
-
-        var info = new ClientInfo
+        Client client;
+        lock (_rotationLock)
+        lock (_lock)
         {
-            SenderId = id,
-            SenderName = name,
-        };
+            // Recheck the credential after the HTTP upgrade and under the rotation lock.
+            if (_disposed || (tokenConfig != null && !ReferenceEquals(tokenConfig, auth.Config)))
+            {
+                socket.Abort();
+                socket.Dispose();
+                return;
+            }
 
-        _clients[webSocket] = info;
-        BroadcastPresence();
+            client = new Client(id[..Math.Min(id.Length, 64)], name[..Math.Min(name.Length, 40)], tokenConfig != null, ct);
+            _clients.Add(client);
+            BroadcastPresence();
+        }
 
-        var buffer = new byte[1024 * 4];
         try
         {
-            while (webSocket.State == WebSocketState.Open && !ct.IsCancellationRequested)
-            {
-                var result = await webSocket.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
-                if (result.MessageType == WebSocketMessageType.Close)
-                {
-                    break;
-                }
-            }
-        }
-        catch
-        {
-            // Socket closed or aborted
+            var receive = ReceiveAsync(socket, client);
+            await Task.WhenAll(receive, SendAsync(socket, client, receive));
         }
         finally
         {
-            if (_clients.TryRemove(webSocket, out _))
+            Task stopTask;
+            lock (_lock)
             {
-                BroadcastPresence();
+                stopTask = StopClient(client);
             }
 
             try
             {
-                if (webSocket.State == WebSocketState.Open || webSocket.State == WebSocketState.CloseReceived)
+                await stopTask;
+            }
+            finally
+            {
+                socket.Dispose();
+                client.Stop.Dispose();
+                lock (_lock)
                 {
-                    await webSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Closing", CancellationToken.None);
+                    _clients.Remove(client);
+                    BroadcastPresence();
+                    client.Finished.SetResult();
                 }
             }
-            catch
+        }
+    }
+
+    private static async Task ReceiveAsync(WebSocket socket, Client client)
+    {
+        var buffer = new ArraySegment<byte>(new byte[4096]);
+        try
+        {
+            while (socket.State is WebSocketState.Open or WebSocketState.CloseSent)
             {
-                // ignore
+                var result = await socket.ReceiveAsync(buffer, client.Stop.Token);
+                if (result.MessageType == WebSocketMessageType.Close) break;
             }
-            webSocket.Dispose();
+        }
+        catch
+        {
+            socket.Abort();
+        }
+        finally
+        {
+            client.Outgoing.Writer.TryComplete();
+        }
+    }
+
+    private static async Task SendAsync(WebSocket socket, Client client, Task receive)
+    {
+        try
+        {
+            await foreach (var frame in client.Outgoing.Reader.ReadAllAsync(client.Stop.Token))
+            {
+                client.Stop.Token.ThrowIfCancellationRequested();
+                if (socket.State != WebSocketState.Open) break;
+
+                using var sendDeadline = CancellationTokenSource.CreateLinkedTokenSource(client.Stop.Token);
+                sendDeadline.CancelAfter(SendTimeout);
+                await socket.SendAsync(new ArraySegment<byte>(frame.Bytes), WebSocketMessageType.Text, true, sendDeadline.Token);
+                if (frame.CloseAfterSend) break;
+            }
+
+            if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            {
+                using var closeDeadline = CancellationTokenSource.CreateLinkedTokenSource(client.Stop.Token);
+                closeDeadline.CancelAfter(SendTimeout);
+                await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Closing", closeDeadline.Token);
+                await receive.WaitAsync(closeDeadline.Token);
+            }
+        }
+        catch
+        {
+            socket.Abort();
         }
     }
 
     public List<PresenceDeviceDto> GetPresenceList()
     {
-        var seen = new Dictionary<string, string>();
-        foreach (var info in _clients.Values)
+        lock (_lock)
         {
-            if (!seen.ContainsKey(info.SenderId))
-            {
-                seen[info.SenderId] = info.SenderName;
-            }
+            return _clients.Select(client => client.Device).DistinctBy(device => device.Id).ToList();
         }
-        return seen.Select(kv => new PresenceDeviceDto(kv.Key, kv.Value)).ToList();
     }
 
-    public void BroadcastPresence()
+    private void BroadcastPresence()
     {
-        Broadcast(new
-        {
-            type = "presence",
-            presence = GetPresenceList()
-        });
+        Broadcast(new { type = "presence", presence = GetPresenceList() });
     }
 
     public void Broadcast<T>(T payload)
     {
-        var json = JsonSerializer.Serialize(payload, _jsonOptions);
-        var bytes = Encoding.UTF8.GetBytes(json);
-        var segment = new ArraySegment<byte>(bytes);
-
-        foreach (var ws in _clients.Keys)
+        var frame = new Frame(JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions));
+        lock (_lock)
         {
-            if (ws.State != WebSocketState.Open) continue;
+            if (_disposed) return;
 
-            _ = Task.Run(async () =>
+            foreach (var client in _clients)
             {
-                try
-                {
-                    await ws.SendAsync(segment, WebSocketMessageType.Text, true, CancellationToken.None);
-                }
-                catch
-                {
-                    if (_clients.TryRemove(ws, out _))
-                    {
-                        BroadcastPresence();
-                    }
-                }
-            });
+                Enqueue(client, frame);
+            }
         }
+    }
+
+    internal AuthConfig RotateToken()
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new { type = "auth", action = "rotated" }, JsonOptions);
+        lock (_rotationLock)
+        {
+            var rotated = auth.RotateToken();
+            lock (_lock)
+            {
+                foreach (var client in _clients)
+                {
+                    Enqueue(client, new Frame(bytes, CloseAfterSend: client.UsesToken));
+                }
+            }
+            return rotated;
+        }
+    }
+
+    private static void Enqueue(Client client, Frame frame)
+    {
+        if (client.Closing) return;
+
+        if (!client.Outgoing.Writer.TryWrite(frame))
+        {
+            StopClient(client);
+        }
+        else if (frame.CloseAfterSend)
+        {
+            client.Closing = true;
+            client.Outgoing.Writer.TryComplete();
+        }
+    }
+
+    private static Task StopClient(Client client)
+    {
+        client.Closing = true;
+        return client.StopTask ??= client.Stop.CancelAsync();
     }
 
     public async ValueTask DisposeAsync()
     {
-        foreach (var ws in _clients.Keys)
+        Task[] sessions;
+        lock (_lock)
         {
-            try
+            _disposed = true;
+            foreach (var client in _clients)
             {
-                ws.Abort();
+                StopClient(client);
             }
-            catch
-            {
-                // ignore
-            }
+            sessions = _clients.Select(client => client.Finished.Task).ToArray();
         }
-        _clients.Clear();
-        await ValueTask.CompletedTask;
+
+        await Task.WhenAll(sessions);
     }
 }
