@@ -6,11 +6,13 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const p = require('C:/Users/USER/AppData/Roaming/npm/node_modules/puppeteer-core');
 
 const CHROME = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const FREEZE = Date.UTC(2026, 0, 15, 12, 0, 0);
-const TOKEN = Buffer.from('ferry-ui-match-synthetic-token').toString('base64url');
+const TOKEN = 'K7Q2-MD49'; /* the made-up code in the design's own sample data */
+const PHONE_HOST = 'ferry-phone.test'; /* the page is a phone on any address that is not loopback */
 const WORD = 'train';
 const VIEWS = [['laptop', 420, 720], ['laptop', 900, 700], ['laptop', 1280, 800], ['phone', 360, 740], ['phone', 412, 915]];
 const THEMES = ['light', 'dark'];
@@ -83,11 +85,19 @@ function parts(at) {
 }
 function extOf(name) { return ((String(name).match(/\.([a-z0-9]{1,8})$/i) || [])[1] || '').toLowerCase(); }
 
-/* Wire rows from the design list. One UI ticket with several files becomes one row each, a few seconds apart. */
-function buildFixture(sample, designDir) {
+/* The design has a picture where the real app has a film. Make a short film of that picture. */
+function film(picture, out, id) {
+  const file = path.join(out, `film-${id}.mp4`);
+  execFileSync('ffmpeg', ['-y', '-loglevel', 'error', '-loop', '1', '-i', picture, '-t', '2', '-r', '10',
+    '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-movflags', '+faststart', file]);
+  return file;
+}
+/* Wire rows from the design list. One UI ticket with several files becomes one row each, a second apart. */
+function buildFixture(sample, designDir, out) {
   const names = sample.names || { L: 'laptop', P: 'phone' };
   const rows = [];
   const files = new Map();
+  const stills = [];
   let pin = 0;
   for (const item of sample.items) {
     const from = item.from === 'P' ? 'P' : 'L';
@@ -110,6 +120,10 @@ function buildFixture(sample, designDir) {
         const id = String(item.id);
         rows.push({ id, kind: 'file', senderId, senderName, text: null, filename: item.name, size: item.size || 0, deleted: !!item.gone, pinnedAt, createdAt: at });
         if (item.src && THUMB.has(extOf(item.name || '')) && !item.gone) files.set(id, path.resolve(designDir, item.src));
+        if (item.src && item.kind === 'video' && !item.gone) {
+          files.set(id, film(path.resolve(designDir, item.src), out, id));
+          stills.push(item.src);
+        }
       }
     });
   }
@@ -127,7 +141,10 @@ function buildFixture(sample, designDir) {
   const withToken = bare.map(u => `${u}?token=${encodeURIComponent(TOKEN)}`);
   const presence = [{ id: 'L1', name: names.L || 'laptop' }, { id: 'P1', name: names.P || 'phone' }];
   const info = { port, ips, urls: withToken, primary: withToken[0], auth: { required: true, paired: true, createdAt: FREEZE, rotatedAt: null } };
-  return { rows, pins, storage, presence, info, files, names };
+  /* what the design shows as new is what came after the read mark */
+  const newest = rows.length ? BigInt(rows[rows.length - 1].id) : 0n;
+  const read = (sample.fresh || []).map(BigInt).reduce((a, b) => (b <= a ? b - 1n : a), newest);
+  return { rows, pins, storage, presence, info, files, names, stills, read: String(read), newest: String(newest) };
 }
 
 function readBody(req) {
@@ -138,11 +155,16 @@ function readBody(req) {
     req.on('error', reject);
   });
 }
-function apiHandler(fix) {
+function apiHandler(fix, designDir) {
   return async function handle(req, res) {
     const url = new URL(req.url, 'http://127.0.0.1');
     const pathname = url.pathname;
     const method = req.method || 'GET';
+    if (pathname.startsWith('/match-still/')) {
+      req.url = pathname.slice('/match-still'.length);
+      serveStatic(designDir, req, res);
+      return true;
+    }
     if (method === 'GET' && pathname === '/api/info') { sendJson(res, 200, fix.info); return true; }
     if (method === 'GET' && pathname === '/api/messages') { sendJson(res, 200, fix.rows); return true; }
     if (method === 'GET' && pathname === '/api/pins') { sendJson(res, 200, fix.pins); return true; }
@@ -215,6 +237,12 @@ const HOOKS = (cfg) => {
   if (document.documentElement) arm();
   else document.addEventListener('DOMContentLoaded', arm);
   try { localStorage.setItem('fy.theme', cfg.theme); } catch (e) {}
+  if (cfg.socket) {
+    try {
+      localStorage.setItem('ferry_last_read_message_id_v1', cfg.read);
+      if (cfg.replaced) localStorage.setItem('ferry_code_replaced_at_id_v1', cfg.replaced);
+    } catch (e) {}
+  }
   if (cfg.phone) {
     try {
       localStorage.setItem('ferry_token', cfg.token);
@@ -250,7 +278,7 @@ const HOOKS = (cfg) => {
       this._l = { open: [], message: [], error: [], close: [] };
       sockets.push(this);
       setTimeout(() => {
-        if (this.readyState === 3) return;
+        if (this.readyState === 3 || window.__ferryMatchDown) return;
         this.readyState = 1;
         this._fire('open', {});
         this._fire('message', { data: JSON.stringify({ type: 'presence', presence }) });
@@ -273,13 +301,28 @@ async function arm(page, cfg) {
   await page.emulateFocusedPage(true).catch(() => {});
   await page.evaluateOnNewDocument(HOOKS, {
     freeze: FREEZE, theme: cfg.theme, phone: phone && cfg.real, laptop: !phone && cfg.real,
-    socket: cfg.real, token: TOKEN, presence: cfg.presence
+    socket: cfg.real, token: TOKEN, presence: cfg.presence, read: cfg.read, replaced: cfg.replaced
   });
   const q = `?view=${cfg.view}&theme=${cfg.theme}`;
   const url = cfg.real && !cfg.designLike ? `${cfg.origin}/index.html` : `${cfg.origin}/index.html${q}`;
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20000 });
   await page.waitForSelector('.app', { timeout: 15000 });
+  if (cfg.stills && cfg.stills.length) await takeStills(page, cfg.stills);
   await settle(page);
+}
+/* Wait until the page has made its own picture of each film. The film codec changes the colours a little,
+   so show the design's picture in its place before the pictures are compared. */
+async function takeStills(page, stills) {
+  await page.waitForFunction(n => {
+    const items = window.FerryHost && window.FerryHost.S.items;
+    return items && items.filter(i => i.kind === 'video' && String(i.src || '').startsWith('blob:')).length === n;
+  }, { timeout: 20000 }, stills.length);
+  await page.evaluate(srcs => {
+    let k = 0;
+    for (const i of window.FerryHost.S.items) if (i.kind === 'video') i.src = '/match-still/' + srcs[k++];
+    window.FerryHost.S.version = '1.0'; /* the design's sample number */
+    window.app.changed();
+  }, stills);
 }
 async function settle(page) {
   await page.evaluate(async () => {
@@ -343,7 +386,7 @@ async function reach(page, state) {
   if (state === 'unpaired') {
     const demo = await page.$('button[data-a="unpair"]');
     if (demo) await page.evaluate(() => document.querySelector('button[data-a="unpair"]').click());
-    else {
+    else if (await page.$('.phone')) {
       await clickSel(page, '[data-do="settings"]');
       await clickSel(page, '[data-do="unpair"]');
       await clickSel(page, '[data-do="unpair"]');
@@ -354,7 +397,7 @@ async function reach(page, state) {
   if (state === 're') {
     const demo = await page.$('button[data-l="re"]');
     if (demo) await page.evaluate(() => document.querySelector('button[data-l="re"]').click());
-    else await page.evaluate(() => { (window.__ferryMatchSockets || []).forEach(s => s.close()); });
+    else await page.evaluate(() => { window.__ferryMatchDown = true; (window.__ferryMatchSockets || []).forEach(s => s.close()); });
     await page.waitForFunction(() => document.body.innerText.includes('Reconnecting'), { timeout: 8000 });
   }
 }
@@ -514,7 +557,13 @@ async function pixels(page, dir) {
   return result;
 }
 
+/* --only <text> runs the cases whose name has that text */
 function cases() {
+  const at = process.argv.indexOf('--only');
+  const only = at < 0 ? '' : process.argv[at + 1] || '';
+  return allCases().filter(c => c.id.includes(only));
+}
+function allCases() {
   const list = [];
   for (const [view, w, h] of VIEWS) for (const theme of THEMES) for (const state of STATES) {
     list.push({ view, w, h, theme, state, id: `${view}-${w}x${h}-${theme}-${STATE_NAME[state]}` });
@@ -531,7 +580,13 @@ async function oneCase(browser, item, origins, designLike) {
     const real = await right.newPage();
     const base = { view: item.view, w: item.w, h: item.h, theme: item.theme, presence: origins.presence };
     await arm(design, { ...base, origin: origins.design, real: false, designLike: true });
-    await arm(real, { ...base, origin: origins.page, real: true, designLike });
+    /* a laptop has no phone when its code was replaced and no phone has come back since */
+    const alone = item.view === 'laptop' && item.state === 'unpaired';
+    await arm(real, {
+      ...base, origin: item.view === 'phone' ? origins.phone : origins.page, real: true, designLike,
+      presence: alone ? origins.presence.filter(d => d.id === 'L1') : origins.presence,
+      read: origins.read, replaced: alone ? origins.newest : null, stills: designLike ? [] : origins.stills
+    });
     await reach(design, item.state);
     await reach(real, item.state);
     await design.bringToFront();
@@ -586,7 +641,7 @@ async function readSample(browser, origin) {
       const app = (window.apps && (window.apps.L || window.apps.P)) || window.app;
       if (!app || !app.S) throw new Error('no app');
       const S = app.S;
-      return JSON.parse(JSON.stringify({ items: S.items, names: S.names, code: S.code, urls: S.urls, limit: S.limit, version: S.version }));
+      return JSON.parse(JSON.stringify({ items: S.items, names: S.names, code: S.code, urls: S.urls, limit: S.limit, version: S.version, fresh: [...app.fresh] }));
     });
   } finally {
     await ctx.close().catch(() => {});
@@ -597,6 +652,7 @@ function launch() {
     executablePath: CHROME, headless: true,
     args: [
       '--allow-file-access-from-files',
+      `--host-resolver-rules=MAP ${PHONE_HOST} 127.0.0.1`,
       '--force-color-profile=srgb',
       '--disable-skia-runtime-opts',
       '--font-render-hinting=none',
@@ -639,10 +695,13 @@ async function main() {
     browsers = [await launch()];
     const sample = await readSample(browsers[0], designSrv.url);
     if (!sample.items || !sample.items.length) throw new Error('empty sample');
-    const fix = buildFixture(sample, designDir);
-    pageSrv = await listen(pageDir, apiHandler(fix));
+    const fix = buildFixture(sample, designDir, out);
+    pageSrv = await listen(pageDir, apiHandler(fix, designDir));
     while (browsers.length < 4) browsers.push(await launch());
-    const origins = { design: designSrv.url, page: pageSrv.url, out, presence: fix.presence };
+    const origins = {
+      design: designSrv.url, page: pageSrv.url, phone: `http://${PHONE_HOST}:${pageSrv.port}`,
+      out, presence: fix.presence, read: fix.read, newest: fix.newest, stills: fix.stills
+    };
     const rows = await pool(browsers, cases(), (browser, item) => oneCase(browser, item, origins, designLike));
     rows.sort((a, b) => cases().findIndex(c => c.id === a.case) - cases().findIndex(c => c.id === b.case));
     const over = writeReports(out, rows);

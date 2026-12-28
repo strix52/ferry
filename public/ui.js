@@ -54,7 +54,7 @@ const PRIME={text:'copy',code:'copy',link:'open',image:'view',set:'view',video:'
 const VERB={copy:'Copy',open:'Open',view:'View',list:'Show files',copylink:'Copy link',save:'Save',saveas:'Save as',folder:'Show in folder',path:'Copy path',there:'Open on laptop',pick:'Select text',pin:'Pin',del:'Delete'};
 const BUSY={open:'Opening…',there:'Opening…',save:'Saving…',saveas:'Saving…',folder:'Opening…'};
 const DONE={copy:'Copied',copylink:'Link copied',save:'Saved',saveas:'Saved',folder:'Shown in folder',path:'Path copied',there:'Opened on laptop',open:'Opened'};
-const FAIL={copy:'Could not copy. Select the text instead.',copylink:'Could not copy. Select the text instead.',path:'Could not copy the path.',open:'The laptop could not open this file.',there:'The laptop could not open this file.',folder:'Could not find this file on the laptop.',save:'Could not save. Try again.',saveas:'Could not save. Try again.',pin:'Could not pin.',del:'Could not delete. Try again.'};
+const FAIL={copy:'Could not copy. Select the text instead.',copylink:'Could not copy. Select the text instead.',path:'Could not copy the path.',open:'The laptop could not open this file.',there:'The laptop could not open this file.',folder:'Could not find this file on the laptop.',save:'Could not save. Try again.',saveas:'Could not save. Try again.',pin:'Could not pin.',del:'Could not delete. Try again.',play:'Could not play this video here. Save it to watch it.'};
 
 function verbs(i,dev){
   const v=[];
@@ -629,7 +629,7 @@ class App{
     const at=(nz,cx,cy)=>{const b=box();nz=Math.max(1,Math.min(Math.max(4,fit()[2]*2),nz));const px=cx-b.left-b.width/2,py=cy-b.top-b.height/2;x=px-(px-x)*nz/z;y=py-(py-y)*nz/z;z=nz;put()};
     const flip=e=>at(z>1?1:Math.max(2,fit()[2]),e.clientX,e.clientY);
     pic.onwheel=e=>{e.preventDefault();at(z*Math.exp(-e.deltaY*.0022),e.clientX,e.clientY)};
-    pic.onpointerdown=e=>{if(e.target.closest('button'))return;pts.set(e.pointerId,e);try{pic.setPointerCapture(e.pointerId)}catch{}moved=false;start=[e.clientX,e.clientY,x,y];if(pts.size===2){const[a,b]=[...pts.values()];d0=[Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY),z]}};
+    pic.onpointerdown=e=>{if(e.target.closest('button,video'))return;pts.set(e.pointerId,e);try{pic.setPointerCapture(e.pointerId)}catch{}moved=false;start=[e.clientX,e.clientY,x,y];if(pts.size===2){const[a,b]=[...pts.values()];d0=[Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY),z]}};
     pic.onpointermove=e=>{if(!pts.has(e.pointerId))return;pts.set(e.pointerId,e);if(pts.size===2){moved=true;const[a,b]=[...pts.values()];at(d0[1]*Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)/d0[0],(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2);return}const dx=e.clientX-start[0],dy=e.clientY-start[1];if(Math.hypot(dx,dy)>6)moved=true;if(z>1){x=start[2]+dx;y=start[3]+dy;put()}else if(!d0)im.style.transform=`translateX(${dx}px)`};
     pic.onpointerup=pic.onpointercancel=e=>{if(!pts.delete(e.pointerId))return;if(pts.size){start=[[...pts.values()][0].clientX,[...pts.values()][0].clientY,x,y];return}const dx=e.clientX-start[0],pinch=d0;d0=0;
       if(z===1&&!pinch){im.style.transform='';if(e.type==='pointerup'&&Math.abs(dx)>50)return this.vstep(dx<0?1:-1)}
@@ -813,8 +813,15 @@ class App{
       case'manyoff':this.sel.clear();this.render();break;
       case'vx':this.vclose();break;case'vp':this.vstep(-1);break;case'vn':this.vstep(1);break;
       case'vsave':case'vfolder':case'vcopy':this.vact(v);break;
-      case'vplay':{b.hidden=true;const a=$('.film i',this.over).animate([{transform:'scaleX(0)'},{transform:'scaleX(1)'}],{duration:6000});a.onfinish=()=>b.hidden=false;break}
+      case'vplay':this.film();break;
     }
+  }
+  /* the browser's own player takes the place of the still picture */
+  film(){
+    const p=this.pics[this.vat()],pic=$('.pic',this.over),u=p&&this.io.film?.(p.i,p.id);if(!u)return this.say(FAIL.play);
+    const m=document.createElement('video');m.controls=m.autoplay=m.playsInline=true;m.setAttribute('aria-label',p.name);
+    m.onerror=()=>{if(m.isConnected){this.vdraw();this.say(FAIL.play)}};m.src=u;
+    $('img',pic).replaceWith(m);$('.play',pic).remove();$('.film',pic).remove();m.focus({preventScroll:true});
   }
   async vact(v){const p=this.pics[this.vat()],b=$(`[data-do=${v}]`,this.over);if(!p||!b||b.dataset.w)return;if(v==='vsave'&&this.why('save',p.i))return this.vsync();const w=b.dataset.w=b.textContent,t={vsave:['saveas','Saving…','Saved'],vfolder:['folder','Opening…','Shown in folder'],vcopy:['copyimage','Copying…','Copied']}[v];
     b.textContent=t[1];try{if(await this.io.act(t[0],p.i,p.id)==='cancelled'){b.textContent=w;delete b.dataset.w;return}b.textContent=t[2]}catch{b.textContent='Failed';this.live(FAIL.save)}setTimeout(()=>{b.textContent=w;delete b.dataset.w},1400)}
@@ -823,7 +830,7 @@ class App{
     if(t.closest('.pins li')&&((c&&k.toLowerCase()==='p')||k==='Delete')){e.preventDefault();this.pin(t.dataset.id);this.ta.focus();return}
     if(this.vi){
       if(k==='Escape')this.vclose();else if(k==='ArrowRight')this.vstep(1);else if(k==='ArrowLeft')this.vstep(-1);else if(c&&k.toLowerCase()==='c'&&L)this.vact('vcopy');
-      else if(k==='Tab'){const f=$$('button:not([hidden]):not([disabled])',this.over).filter(b=>b.offsetParent),n=f.indexOf(document.activeElement);f[(n+(e.shiftKey?-1:1)+f.length)%f.length].focus()}else return;
+      else if(k==='Tab'){const f=$$('button:not([hidden]):not([disabled]),video',this.over).filter(b=>b.offsetParent),n=f.indexOf(document.activeElement);f[(n+(e.shiftKey?-1:1)+f.length)%f.length].focus()}else return;
       e.preventDefault();return;
     }
     if(c&&!e.altKey){

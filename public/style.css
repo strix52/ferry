@@ -524,6 +524,7 @@ mark{background:var(--on);color:var(--paper);border-radius:1px}
 .btn[aria-disabled=true]{background:var(--plain);color:var(--soft);cursor:default;filter:none}
 .pic{position:relative;overflow:hidden;touch-action:none}
 .pic img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;animation:fade .14s;-webkit-user-drag:none}
+.pic video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}.pic video:focus-visible{outline:0}
 .pic.in2{cursor:grab}
 @keyframes fade{from{opacity:0}}
 .pic .sq{position:absolute;top:50%;margin-top:-32px;height:64px;min-width:48px;background:#050f0bb3;z-index:2}

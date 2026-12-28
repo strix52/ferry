@@ -69,6 +69,8 @@ Ferry.bridge=(dev,back)=>{
     pair:need('pair'),unpair:need('unpair'),newCode:need('newCode'),rename:need('rename'),
     window:need('window'),restart:need('restart'),
     dragOut,
+    /* the address the viewer plays a video from, or nothing */
+    film:(i,id)=>back.film?.(i,id),
     preview:f=>f instanceof Blob?URL.createObjectURL(f):undefined,
     /* seen marks count only while a person can see the page */
     active:()=>back.active?back.active():!document.hidden&&document.hasFocus(),

@@ -20,6 +20,9 @@
   const THUMBABLE = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp']);
   const VIDEO_EXT = new Set(['mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v']);
   const STALE = Symbol('stale');
+  const MAX_STILLS = 60; // pictures made from older videos, for one visit
+  const STILL_WIDTH = 960;
+  const STILL_TIMEOUT_MS = 15000;
 
   function fileExt(name) {
     const s = String(name || '');
@@ -484,6 +487,82 @@
       return res.json();
     }
 
+    // ---- video stills ----
+    /* The server keeps no picture of a video, so the page takes one frame from the file itself, one video at a time.
+       A video this browser cannot play keeps its plain file ticket. */
+    const stills = new Map(); // id -> address of the picture, '' when there is none, null while it waits
+    const stillQueue = [];
+    let stillBusy = false;
+    let stillsMade = 0;
+
+    function stillFor(id) {
+      if (!stills.has(id)) {
+        stills.set(id, null);
+        stillQueue.push(id);
+        setTimeout(nextStill, 0);
+      }
+      return stills.get(id) || undefined;
+    }
+
+    async function nextStill() {
+      if (stillBusy || destroyed || document.hidden || !stillQueue.length || stillsMade >= MAX_STILLS) return;
+      stillBusy = true;
+      const id = stillQueue.pop(); // the newest first
+      try {
+        const url = await takeStill(downloadUrl(id));
+        if (destroyed) { if (url) URL.revokeObjectURL(url); return; }
+        stills.set(id, url);
+        if (url) { stillsMade++; showStills(); }
+      } catch {
+        if (document.hidden) stillQueue.push(id); // asked again when the page is seen
+        else stills.delete(id); // the next full list asks again
+      } finally {
+        stillBusy = false;
+        setTimeout(nextStill, 0);
+      }
+    }
+
+    /* resolves to an address, or '' when the file has no picture to give; rejects when it could not tell */
+    function takeStill(url) {
+      return new Promise((resolve, reject) => {
+        const v = document.createElement('video');
+        if (typeof v.canPlayType !== 'function') { resolve(''); return; }
+        let timer = null;
+        const end = (done, value) => {
+          clearTimeout(timer);
+          v.onloadedmetadata = v.onseeked = v.onerror = null;
+          v.removeAttribute('src');
+          v.load();
+          done(value);
+        };
+        /* a browser may stop loading in a page nobody sees: that says nothing about the file */
+        timer = setTimeout(() => end(reject, new Error('timeout')), STILL_TIMEOUT_MS);
+        v.muted = true;
+        v.playsInline = true;
+        v.preload = 'auto';
+        v.onerror = () => (v.error?.code === 2 ? end(reject, new Error('network')) : end(resolve, ''));
+        /* The first frame is often black. Seek at once, so only the frame that is used gets loaded. */
+        v.onloadedmetadata = () => { v.currentTime = Math.min(0.5, (v.duration || 0) / 2); };
+        v.onseeked = () => {
+          const w = Math.min(STILL_WIDTH, v.videoWidth);
+          if (!w) { end(resolve, ''); return; }
+          const c = document.createElement('canvas');
+          c.width = w;
+          c.height = Math.round(v.videoHeight * w / v.videoWidth);
+          c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+          c.toBlob(b => end(resolve, b ? URL.createObjectURL(b) : ''), 'image/jpeg', 0.82);
+        };
+        v.src = url;
+      });
+    }
+
+    /* a list that was read before a picture was ready comes without it */
+    function showStills() {
+      const bare = r => r.kind === 'video' && !r.src && !r.gone && stills.get(String(r.id));
+      if (!app || !S.items.some(i => bare(i) || i.parts?.some(bare))) return;
+      app.swap(list => list.map(r => (bare(r) ? { ...r, src: stills.get(String(r.id)) } : r)));
+    }
+
     // ---- DTO <-> row conversion ----
     function dtoToRow(m) {
       const id = String(m.id);
@@ -508,7 +587,8 @@
           size: Number(m.size || 0),
           gone,
         };
-        if (!gone && isThumbable(name)) row.src = downloadUrl(id);
+        if (!gone && kind === 'image') row.src = downloadUrl(id);
+        if (!gone && kind === 'video') row.src = stillFor(id);
         return row;
       }
       const text = String(m.text ?? '');
@@ -735,12 +815,14 @@
             const inFlight = S.items.filter(i => i.x && i.from === dev);
             S.items = Ferry.join(rows).concat(inFlight);
             if (app) app.reset(unseenIds);
+            showStills();
             saveReadMarker();
             notifyReady();
             return;
           }
           if (app) {
             app.merge(rows);
+            showStills();
             queueReadMarkerSave();
           } else {
             S.items = Ferry.join(rows);
@@ -762,6 +844,7 @@
           if (!merged && preparedRows && seq === historyAppliedSeq) {
             app.merge(preparedRows);
           }
+          showStills();
           queueReadMarkerSave();
         } else {
           const rows = await fetchAndPrepare();
@@ -1070,6 +1153,7 @@
         S.items = Ferry.join([...m.values()]);
       }
 
+      showStills(); // a picture can be ready before its ticket is in the list
       revokePreviews(job.files);
       updateBusy();
       processUploadQueue();
@@ -1156,7 +1240,8 @@
             gone: 0,
             pinned: 0,
           };
-          if (isThumbable(fileEntry.name)) row.src = downloadUrl(serverId);
+          if (row.kind === 'image') row.src = downloadUrl(serverId);
+          if (row.kind === 'video') row.src = stillFor(serverId);
           job.sentRows.push(row);
           if (!job.wsRows.has(serverId)) watchSentMessage(serverId);
           job.nextIndex++;
@@ -1210,6 +1295,12 @@
       url(item, fileId) {
         if (dev !== 'L' || !item || item.gone || item.x || fileId == null) return undefined;
         return downloadUrl(fileId);
+      },
+
+      /* the address the viewer plays a video from */
+      film(item, fileId) {
+        if (!item || item.gone || item.x || S.link === 'off' || S.link === 're') return undefined;
+        return downloadUrl(fileId ?? item.id);
       },
 
       async file(verb, item, fileId) {
@@ -1602,6 +1693,7 @@
     // ---- DOM & host event wiring ----
     let themeObserver = null;
     const onVisibility = () => {
+      if (!document.hidden) nextStill();
       if (document.visibilityState === 'hidden') {
         hiddenSince = Date.now();
         clearReconnectTimer();

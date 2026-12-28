@@ -1395,3 +1395,91 @@ test("pins count files, and a cancelled save does not say it saved", async () =>
   assert.equal(a.flash.f, undefined);
   assert.equal(a.punched.size, 0);
 });
+
+/* a browser that makes a picture of any video, except the ones named in bad */
+function withVideo(env, bad = {}) {
+  const make = env.ctx.document.createElement;
+  const asked = [];
+  env.ctx.document.createElement = (tag) => {
+    const el = make(tag);
+    if (tag === "video") {
+      Object.assign(el, {
+        canPlayType: () => "maybe", load() {}, removeAttribute() {}, duration: 6, videoWidth: 1920, videoHeight: 1080,
+      });
+      Object.defineProperty(el, "src", { set(u) {
+        const id = /download\/(\d+)/.exec(u)[1];
+        asked.push(id);
+        queueMicrotask(() => {
+          if (!bad[id]) return el.onloadedmetadata();
+          el.error = { code: bad[id] };
+          el.onerror();
+        });
+      } });
+      Object.defineProperty(el, "currentTime", { set() { queueMicrotask(() => el.onseeked()); } });
+    }
+    if (tag === "canvas") {
+      el.getContext = () => ({ drawImage() {} });
+      el.toBlob = (cb) => cb(new Blob(["x"], { type: "image/jpeg" }));
+    }
+    return el;
+  };
+  return asked;
+}
+const rest = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+
+test("videos get a picture, newest first, and one that cannot play stays a plain ticket", async () => {
+  const { env, host, app, rows, dto } = uploadEnv();
+  const bad = { 2: 4, 3: 2 };
+  const asked = withVideo(env, bad);
+  rows.push(dto(1, "a.mp4", 10), dto(2, "bad.mp4", 10), dto(3, "cut.mp4", 10));
+  host.attach(app);
+  await host._internal.loadHistory();
+  await rest();
+  const src = (id) => host.S.items.flatMap((i) => i.parts || [i]).find((i) => i.id === id).src;
+  assert.deepEqual(asked, ["3", "2", "1"]);
+  assert.match(src("1"), /^blob:/);
+  assert.equal(src("2"), undefined);
+  assert.equal(src("3"), undefined);
+
+  // The network came back: only the video that was cut off is asked for again.
+  delete bad[3];
+  await host._internal.loadHistory();
+  await rest();
+  assert.deepEqual(asked, ["3", "2", "1", "3"]);
+  assert.match(src("3"), /^blob:/);
+  assert.match(src("1"), /^blob:/);
+  host.destroy();
+});
+
+test("a sent video gets its picture when the picture is ready before the batch ends", async () => {
+  const { env, host, app, file } = uploadEnv();
+  withVideo(env);
+  host.attach(app);
+  await host._internal.loadHistory();
+  await host.back.sendFiles({ kind: "batch", name: "2 files", files: [file("one.mp4", 10), file("two.txt", 20)] });
+  env.xhrs[0].succeed(200, { ok: true, id: 5 });
+  await rest();
+  env.xhrs[1].succeed(200, { ok: true, id: 6 });
+  await rest();
+  const film = host.S.items.flatMap((i) => i.parts || [i]).find((i) => i.id === "5");
+  assert.equal(film.x, undefined);
+  assert.match(film.src, /^blob:/);
+  host.destroy();
+});
+
+test("a hidden page takes no pictures of videos until it is seen", async () => {
+  const { env, host, app, rows, dto } = uploadEnv();
+  const asked = withVideo(env);
+  rows.push(dto(1, "a.mp4", 10));
+  host.attach(app);
+  env.ctx.document.hidden = true;
+  await host._internal.loadHistory();
+  await rest();
+  assert.deepEqual(asked, []);
+  env.ctx.document.hidden = false;
+  env.emitDoc("visibilitychange");
+  await rest();
+  assert.deepEqual(asked, ["1"]);
+  assert.match(host.S.items[0].src, /^blob:/);
+  host.destroy();
+});
