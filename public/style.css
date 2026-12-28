@@ -403,12 +403,11 @@ body {
 
 /* text object */
 .text-card {
-  display: flex; align-items: center; gap: 8px;
-  min-height: 64px; background: var(--elev-2); border: 1px solid var(--line);
+  background: var(--elev-2); border: 1px solid var(--line);
   border-radius: 14px; overflow: hidden;
 }
 .bubble {
-  flex: 1; min-width: 0; padding: 14px 16px;
+  padding: 14px 16px 12px;
   background: transparent;
   color: var(--text);
   font-size: 14.5px;
@@ -416,7 +415,7 @@ body {
   word-break: break-word;
 }
 .bubble a { color: var(--accent-2); text-decoration: underline; text-underline-offset: 2px; }
-.message-actions { display: flex; gap: 5px; padding: 8px; flex: none; }
+.message-actions { display: flex; flex-wrap: wrap; gap: 7px; padding: 0 12px 12px; }
 
 /* ============================================================ FILE CARD */
 .card {
@@ -613,20 +612,21 @@ body {
   z-index: 60;
   display: flex;
   flex-direction: column;
-  min-width: 140px;
+  min-width: 168px;
   animation: pop 0.15s ease both;
 }
 .attach-menu-item {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
+  gap: 12px;
+  min-height: 48px;
+  padding: 0 14px;
   background: transparent;
   border: none;
   border-radius: 8px;
   color: var(--text);
   font-family: inherit;
-  font-size: 13px;
+  font-size: 14.5px;
   font-weight: 500;
   cursor: pointer;
   text-align: left;
@@ -654,7 +654,8 @@ body {
   transition: background 0.16s, border-color 0.16s, color 0.16s, transform 0.05s;
 }
 .icon-btn:hover,
-#attachBtn:hover {
+#attachBtn:hover,
+#attachBtn[aria-expanded="true"] {
   background: var(--elev-3);
   border-color: var(--line-strong);
   color: var(--text);
@@ -934,9 +935,8 @@ body {
   .day-sep, .new-sep { margin-left: 16px; }
   .bubble-col { grid-column: 2; grid-row: 2; }
   .bubble-col { max-width: 100%; }
-  .text-card { align-items: center; flex-direction: row; gap: 0; }
   .bubble { padding: 12px; }
-  .message-actions { justify-content: flex-end; padding: 7px; }
+  .message-actions { padding: 0 8px 8px; gap: 5px; }
   .act { min-height: 48px; }
   .card { width: 100%; }
   .card-row { padding: 11px; }

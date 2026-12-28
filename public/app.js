@@ -1209,75 +1209,58 @@ input.addEventListener("keydown", (e) => {
   sendText();
 });
 sendBtn.addEventListener("click", sendText);
-let attachPressTimer = null;
-let attachLongPressed = false;
-let attachStartX = 0;
-let attachStartY = 0;
 
-function showAttachMenu() {
-  $("#attachMenu")?.classList.remove("hidden");
-}
-
-function hideAttachMenu() {
-  $("#attachMenu")?.classList.add("hidden");
-}
-
+// ---- attach menu ----
 const attachBtn = $("#attachBtn");
-if (attachBtn) {
-  attachBtn.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 && e.pointerType === "mouse") return;
-    attachLongPressed = false;
-    attachStartX = e.clientX;
-    attachStartY = e.clientY;
-    clearTimeout(attachPressTimer);
-    attachPressTimer = setTimeout(() => {
-      attachLongPressed = true;
-      try { navigator.vibrate?.(35); } catch (_) {}
-      showAttachMenu();
-    }, 450);
-  });
+const attachMenu = $("#attachMenu");
+const attachItems = [["#fileBtn", fileInput], ["#photoBtn", photoInput], ["#folderBtn", folderInput]]
+  .map(([id, picker]) => ({ button: $(id), picker }));
 
-  const cancelPress = (e) => {
-    if (attachPressTimer && e && e.clientX !== undefined) {
-      const dx = Math.abs(e.clientX - attachStartX);
-      const dy = Math.abs(e.clientY - attachStartY);
-      if (dx > 10 || dy > 10) clearTimeout(attachPressTimer);
-    } else {
-      clearTimeout(attachPressTimer);
-    }
-  };
-
-  attachBtn.addEventListener("pointermove", cancelPress);
-  attachBtn.addEventListener("pointerup", () => clearTimeout(attachPressTimer));
-  attachBtn.addEventListener("pointercancel", () => clearTimeout(attachPressTimer));
-
-  attachBtn.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    clearTimeout(attachPressTimer);
-    showAttachMenu();
-  });
-
-  attachBtn.addEventListener("click", () => {
-    if (attachLongPressed) {
-      attachLongPressed = false;
-      return;
-    }
-    hideAttachMenu();
-    fileInput.click();
-  });
+function attachMenuOpen() { return !attachMenu.classList.contains("hidden"); }
+function openAttachMenu() {
+  attachMenu.classList.remove("hidden");
+  attachBtn.setAttribute("aria-expanded", "true");
+  attachItems[0].button.focus();
+}
+function closeAttachMenu() {
+  if (!attachMenuOpen()) return;
+  // Hiding a focused item drops focus, so hand it to the + button first.
+  // Focus the user already moved to another control stays there.
+  const focused = document.activeElement;
+  if (!focused || focused === document.body || attachMenu.contains(focused)) attachBtn.focus();
+  attachMenu.classList.add("hidden");
+  attachBtn.setAttribute("aria-expanded", "false");
 }
 
-$("#photoBtn")?.addEventListener("click", () => {
-  hideAttachMenu();
-  photoInput?.click();
+attachBtn.addEventListener("click", () => {
+  if (attachMenuOpen()) closeAttachMenu();
+  else openAttachMenu();
 });
+for (const { button, picker } of attachItems) {
+  button.addEventListener("click", () => {
+    closeAttachMenu();
+    // Browsers only open a picker straight from the tap, so nothing may be awaited here.
+    picker.click();
+  });
+}
+attachMenu.addEventListener("keydown", (e) => {
+  // Tab continues from the + button, which takes focus as the menu closes.
+  if (e.key === "Tab") { closeAttachMenu(); return; }
+  const at = attachItems.findIndex(({ button }) => button === document.activeElement);
+  const last = attachItems.length - 1;
+  const next = { ArrowDown: at === last ? 0 : at + 1, ArrowUp: at <= 0 ? last : at - 1, Home: 0, End: last }[e.key];
+  if (next === undefined) return;
+  e.preventDefault();
+  attachItems[next].button.focus();
+});
+// Capture, so controls that stop propagation still count as an outside tap.
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#attachMenu, #attachBtn")) closeAttachMenu();
+}, true);
+
 photoInput?.addEventListener("change", () => {
   if (photoInput.files.length) uploadFiles([...photoInput.files]);
   photoInput.value = "";
-});
-$("#folderBtn")?.addEventListener("click", () => {
-  hideAttachMenu();
-  folderInput?.click();
 });
 folderInput?.addEventListener("change", () => {
   // A directory pick sweeps up dotfiles nobody chose one by one. Picking or
@@ -1289,11 +1272,6 @@ folderInput?.addEventListener("change", () => {
 fileInput.addEventListener("change", () => {
   if (fileInput.files.length) uploadFiles([...fileInput.files]);
   fileInput.value = "";
-});
-document.addEventListener("click", (e) => {
-  if (!e.target.closest("#attachMenu") && !e.target.closest("#attachBtn")) {
-    hideAttachMenu();
-  }
 });
 scrollArea.addEventListener("scroll", markReadAtBottom);
 $("#unreadCount").addEventListener("click", () => {
@@ -1507,12 +1485,13 @@ $("#closeSettings").addEventListener("click", closeSettings);
 $("#settingsBackdrop").addEventListener("click", closeSettings);
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    if (attachMenuOpen()) { closeAttachMenu(); return; }
     $("#connectModal").classList.add("hidden");
     if ($("#settingsDrawer").classList.contains("open")) closeSettings();
     if (!$("#filterBar").classList.contains("hidden")) closeFilter();
-    hideAttachMenu();
   } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
     e.preventDefault();
+    closeAttachMenu();
     openFilter();
   }
 });

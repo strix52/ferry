@@ -309,3 +309,118 @@ test("a rotation asks a phone to pair again but not the laptop's own page", () =
     assert.equal(app.notices, notices);
   }
 });
+
+// Runs the attach menu code from app.js against small stand-ins for the elements it uses.
+function loadAttachMenu() {
+  const start = appSource.indexOf("// ---- attach menu ----");
+  const end = appSource.indexOf('photoInput?.addEventListener("change"');
+  assert.ok(start >= 0 && end > start, "could not locate attach menu section in public/app.js");
+  const opened = [];
+  const element = (name) => {
+    const classes = new Set();
+    const listeners = {};
+    const attributes = {};
+    const el = {
+      name, listeners, attributes,
+      classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c) },
+      setAttribute: (key, value) => { attributes[key] = value; },
+      addEventListener: (type, fn) => { listeners[type] = fn; },
+      contains: (other) => other === el,
+      closest: () => null,
+      focus: () => { ctx.document.activeElement = el; },
+      click: () => listeners.click?.(),
+    };
+    return el;
+  };
+  const elements = {};
+  const picker = (name) => ({ click: () => opened.push(name) });
+  const documentListeners = {};
+  const ctx = {
+    opened,
+    $: (id) => (elements[id] ??= element(id)),
+    fileInput: picker("file"), photoInput: picker("photo"), folderInput: picker("folder"),
+    document: {
+      body: element("body"), activeElement: null,
+      addEventListener: (type, fn, capture) => { documentListeners[type] = { fn, capture }; },
+    },
+  };
+  ctx.$("#attachMenu").classList.add("hidden");
+  vm.runInNewContext(appSource.slice(start, end), ctx);
+  const items = ["#fileBtn", "#photoBtn", "#folderBtn"].map(ctx.$);
+  ctx.$("#attachMenu").contains = (other) => items.includes(other);
+  return Object.assign(ctx, {
+    plus: ctx.$("#attachBtn"), items, element, documentListeners,
+    focused: () => ctx.document.activeElement?.name,
+    press: (key) => {
+      let prevented = false;
+      ctx.$("#attachMenu").listeners.keydown({ key, preventDefault: () => { prevented = true; } });
+      return prevented;
+    },
+  });
+}
+
+test("the + button toggles the attach menu and reports its state", () => {
+  const app = loadAttachMenu();
+  app.plus.click();
+  assert.equal(app.attachMenuOpen(), true);
+  assert.equal(app.plus.attributes["aria-expanded"], "true");
+  assert.equal(app.focused(), "#fileBtn");
+  app.plus.click();
+  assert.equal(app.attachMenuOpen(), false);
+  assert.equal(app.plus.attributes["aria-expanded"], "false");
+  assert.equal(app.focused(), "#attachBtn");
+  assert.deepEqual(app.opened, []);
+});
+
+test("each attach choice opens its picker within the tap and closes the menu", () => {
+  for (const [index, name] of ["file", "photo", "folder"].entries()) {
+    const app = loadAttachMenu();
+    app.plus.click();
+    app.items[index].click();
+    assert.deepEqual(app.opened, [name]);
+    assert.equal(app.attachMenuOpen(), false);
+    assert.equal(app.focused(), "#attachBtn");
+  }
+});
+
+test("an outside tap closes the attach menu without taking focus from another control", () => {
+  const app = loadAttachMenu();
+  const { fn, capture } = app.documentListeners.click;
+  assert.equal(capture, true);
+  app.plus.click();
+  fn({ target: { closest: () => app.plus } });
+  assert.equal(app.attachMenuOpen(), true, "a tap inside keeps it open");
+  app.document.activeElement = app.document.body;
+  fn({ target: { closest: () => null } });
+  assert.equal(app.attachMenuOpen(), false);
+  assert.equal(app.focused(), "#attachBtn");
+
+  app.plus.click();
+  app.element("composer").focus();
+  fn({ target: { closest: () => null } });
+  assert.equal(app.attachMenuOpen(), false);
+  assert.equal(app.focused(), "composer");
+});
+
+test("arrow keys wrap through the attach menu and Tab leaves it", () => {
+  const app = loadAttachMenu();
+  app.plus.click();
+  const visited = ["ArrowDown", "ArrowDown", "ArrowDown", "ArrowUp", "Home", "End"].map((key) => {
+    assert.equal(app.press(key), true);
+    return app.focused();
+  });
+  assert.deepEqual(visited, ["#photoBtn", "#folderBtn", "#fileBtn", "#folderBtn", "#fileBtn", "#folderBtn"]);
+  assert.equal(app.press("Tab"), false, "Tab keeps its normal behaviour");
+  assert.equal(app.attachMenuOpen(), false);
+  assert.equal(app.focused(), "#attachBtn");
+});
+
+test("attach menu markup names the button, the menu and its three items", () => {
+  const button = indexHtml.match(/<button[^>]*id="attachBtn"[^>]*>/)[0];
+  for (const attribute of ['aria-label="Attach"', 'aria-haspopup="menu"', 'aria-expanded="false"', 'aria-controls="attachMenu"']) {
+    assert.ok(button.includes(attribute), attribute);
+  }
+  assert.match(indexHtml, /<div[^>]*id="attachMenu"[^>]*role="menu"/);
+  const labels = [...indexHtml.matchAll(/role="menuitem"[\s\S]*?<span>([^<]+)<\/span>/g)].map((m) => m[1]);
+  assert.deepEqual(labels, ["File", "Photo", "Folder"]);
+});

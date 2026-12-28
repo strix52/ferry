@@ -230,17 +230,21 @@
       <input class="hidden" id="fileInput" multiple type="file" />
       <input class="hidden" id="folderInput" multiple type="file" webkitdirectory />
       <input class="hidden" id="photoInput" multiple type="file" accept="image/*" />
-      <div class="attach-menu hidden" id="attachMenu">
-        <button type="button" class="attach-menu-item" id="photoBtn">
-          <svg class="ico ico-sm"><use href="#i-image"/></svg>
-          <span>Send photo</span>
+      <div class="attach-menu hidden" id="attachMenu" role="menu" aria-labelledby="attachBtn">
+        <button type="button" class="attach-menu-item" id="fileBtn" role="menuitem" tabindex="-1">
+          <svg class="ico" aria-hidden="true"><use href="#i-file"/></svg>
+          <span>File</span>
         </button>
-        <button type="button" class="attach-menu-item" id="folderBtn">
-          <svg class="ico ico-sm"><use href="#i-folder"/></svg>
-          <span>Send folder</span>
+        <button type="button" class="attach-menu-item" id="photoBtn" role="menuitem" tabindex="-1">
+          <svg class="ico" aria-hidden="true"><use href="#i-image"/></svg>
+          <span>Photo</span>
+        </button>
+        <button type="button" class="attach-menu-item" id="folderBtn" role="menuitem" tabindex="-1">
+          <svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg>
+          <span>Folder</span>
         </button>
       </div>
-      <button class="icon-btn" id="attachBtn" title="Send file (hold for photos or a folder)" aria-label="Send file"><svg class="ico"><use href="#i-add"/></svg></button>
+      <button type="button" class="icon-btn" id="attachBtn" title="Attach" aria-label="Attach" aria-haspopup="menu" aria-expanded="false" aria-controls="attachMenu"><svg class="ico" aria-hidden="true"><use href="#i-add"/></svg></button>
       <div class="input-wrap">
         <textarea id="input" placeholder="Type a message..." rows="1" enterkeyhint="enter" aria-label="Message"></textarea>
       </div>
