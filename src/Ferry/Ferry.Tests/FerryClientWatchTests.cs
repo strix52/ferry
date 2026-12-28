@@ -1,13 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
-using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Ferry;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Xunit;
 
 namespace Ferry.Tests;
@@ -24,20 +25,15 @@ public sealed class FerryClientWatchTests
     private static async Task<(List<FerryMessage> Received, int Changes)> WatchAsync(
         int frameSize, params byte[][] payloads)
     {
-        var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-
-        using var listener = new HttpListener();
-        listener.Prefixes.Add($"http://localhost:{port}/");
-        listener.Start();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
 
-        var server = Task.Run(async () =>
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        await using var app = builder.Build();
+        app.UseWebSockets();
+        app.Run(async context =>
         {
-            var context = await listener.GetContextAsync();
-            var socket = (await context.AcceptWebSocketAsync(null)).WebSocket;
+            using var socket = await context.WebSockets.AcceptWebSocketAsync();
             foreach (var payload in payloads)
             {
                 for (var at = 0; at < payload.Length; at += frameSize)
@@ -49,15 +45,15 @@ public sealed class FerryClientWatchTests
             }
             await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, timeout.Token);
         });
+        await app.StartAsync(timeout.Token);
 
         var received = new List<FerryMessage>();
         var changes = 0;
-        using var client = new FerryClient(baseAddress: $"http://localhost:{port}");
+        using var client = new FerryClient(baseAddress: Assert.Single(app.Urls));
         await client.WatchAsync(
             () => { changes++; return Task.CompletedTask; },
             timeout.Token,
             onMessage: message => { received.Add(message); return Task.CompletedTask; });
-        await server;
         return (received, changes);
     }
 

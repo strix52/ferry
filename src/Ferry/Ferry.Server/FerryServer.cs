@@ -4,6 +4,7 @@ using Ferry.Server.Endpoints;
 using Ferry.Server.WebSockets;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.WebSockets;
 using Microsoft.Extensions.Logging;
 
@@ -12,6 +13,7 @@ namespace Ferry.Server;
 public sealed class FerryServerConfig
 {
     public int Port { get; init; } = 8787;
+    public bool ListenOnLan { get; init; }
     public string DataDir { get; init; } = "";
     public string PublicDir { get; init; } = "";
 }
@@ -44,11 +46,7 @@ public sealed class FerryServerInstance : IAsyncDisposable
     {
         var builder = WebApplication.CreateBuilder();
 
-        builder.WebHost.ConfigureKestrel(options =>
-        {
-            options.ListenAnyIP(config.Port);
-            options.Limits.MaxRequestBodySize = JsonRequestBodyLimit;
-        });
+        builder.WebHost.ConfigureKestrel(options => ConfigureKestrel(options, config));
 
         builder.Logging.ClearProviders();
 
@@ -65,6 +63,16 @@ public sealed class FerryServerInstance : IAsyncDisposable
 
         await app.StartAsync(ct);
         return new FerryServerInstance(app, db, auth, hub, config.Port);
+    }
+
+    internal static void ConfigureKestrel(KestrelServerOptions options, FerryServerConfig config)
+    {
+        if (config.ListenOnLan)
+            options.ListenAnyIP(config.Port);
+        else
+            options.ListenLocalhost(config.Port);
+
+        options.Limits.MaxRequestBodySize = JsonRequestBodyLimit;
     }
 
     internal static WebSocketOptions CreateWebSocketOptions() => new()

@@ -66,6 +66,7 @@ try {
   $start.WorkingDirectory = $package
   $start.EnvironmentVariables['FERRY_DATA_DIR'] = (Join-Path $output 'smoke-data')
   $start.EnvironmentVariables['FERRY_PORT'] = [string]$smokePort
+  $start.EnvironmentVariables['FERRY_LOOPBACK_ONLY'] = '1'
   $start.EnvironmentVariables['FERRY_PUBLIC_DIR'] = (Join-Path $package 'public')
   $smoke = [System.Diagnostics.Process]::Start($start)
   try {

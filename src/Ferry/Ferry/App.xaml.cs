@@ -1,5 +1,6 @@
 using System.IO;
 using System.Windows;
+using Ferry.Server;
 
 namespace Ferry;
 
@@ -37,6 +38,15 @@ public partial class App : Application
     public static bool StartInTray { get; private set; }
     internal static bool ShouldStartInTray(IEnumerable<string> args) =>
         !args.Contains("--show-window", StringComparer.OrdinalIgnoreCase);
+
+    internal static FerryServerConfig CreateServerConfig(int port, string dataDir, string publicDir) => new()
+    {
+        Port = port,
+        DataDir = dataDir,
+        PublicDir = publicDir,
+        ListenOnLan = Environment.GetEnvironmentVariable("FERRY_LOOPBACK_ONLY") != "1",
+    };
+
     private Ferry.Server.FerryServerInstance? _server;
     private SingleInstance? _instance;
 
@@ -79,12 +89,7 @@ public partial class App : Application
             StartupWarning = $"Phone client missing: {publicDir}";
         }
 
-        var config = new Ferry.Server.FerryServerConfig
-        {
-            Port = port,
-            DataDir = dataDir,
-            PublicDir = publicDir,
-        };
+        var config = CreateServerConfig(port, dataDir, publicDir);
 
         try
         {
