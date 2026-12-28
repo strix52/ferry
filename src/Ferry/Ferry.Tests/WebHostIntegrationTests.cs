@@ -195,6 +195,14 @@ if (window.chrome && window.chrome.webview) {
                     coldSw.Stop();
                     var coldMs = coldSw.ElapsedMilliseconds;
 
+                    // Verify WebView2 viewport bounds synced on cold reveal without needing a resize.
+                    var innerW = int.Parse((await window.WebHost.ExecuteScriptForTestingAsync("window.innerWidth"))!);
+                    var innerH = int.Parse((await window.WebHost.ExecuteScriptForTestingAsync("window.innerHeight"))!);
+                    var expectedW = (int)Math.Round(window.ActualWidth - 10);
+                    var expectedH = (int)Math.Round(window.ActualHeight - 10);
+                    Assert.InRange(innerW, expectedW - 4, expectedW + 4);
+                    Assert.InRange(innerH, expectedH - 4, expectedH + 4);
+
                     // Verify __ferryHost injected before any page script ran.
                     var bootHostJson = await window.WebHost.ExecuteScriptForTestingAsync("JSON.stringify(window.__bootHost)");
                     var bootHostStr = JsonSerializer.Deserialize<string>(bootHostJson!);

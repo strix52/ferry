@@ -135,7 +135,7 @@ internal sealed class WebHost : IDisposable
         {
             _readyFallbackTimer.Stop();
             if (_webView is not null && _windowVisible && State == WebHostState.Active)
-                _webView.Visibility = Visibility.Visible;
+                RevealWebView();
         };
     }
 
@@ -208,7 +208,7 @@ internal sealed class WebHost : IDisposable
         {
             try
             {
-                _webView.Visibility = Visibility.Visible;
+                RevealWebView();
                 if (core.IsSuspended) core.Resume();
                 core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal;
                 SetState(WebHostState.Active);
@@ -227,7 +227,7 @@ internal sealed class WebHost : IDisposable
         }
         else if (_webView is not null && _pageReady)
         {
-            _webView.Visibility = Visibility.Visible;
+            RevealWebView();
         }
 
         SendEventJson(ActiveJson(true));
@@ -267,9 +267,20 @@ internal sealed class WebHost : IDisposable
         _pageReady = true;
         _readyFallbackTimer.Stop();
         if (_webView is not null && _windowVisible && State == WebHostState.Active)
-            _webView.Visibility = Visibility.Visible;
+            RevealWebView();
         FlushPendingEvents();
         PageReady?.Invoke();
+    }
+
+    private void RevealWebView()
+    {
+        if (_webView is null) return;
+        _webView.Visibility = Visibility.Visible;
+        // Hidden -> Visible does not re-run arrange on HwndHost, which can leave
+        // WebView2 unpainted with stale initial bounds until the window resizes.
+        _webView.InvalidateMeasure();
+        _webView.InvalidateArrange();
+        _container.UpdateLayout();
     }
 
     public void SendActive(bool on) => SendEventJson(ActiveJson(on));
@@ -609,7 +620,7 @@ internal sealed class WebHost : IDisposable
             {
                 if (core.IsSuspended) core.Resume();
                 core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal;
-                if (_windowVisible) _webView.Visibility = Visibility.Visible;
+                if (_windowVisible) RevealWebView();
                 return false;
             }
 
