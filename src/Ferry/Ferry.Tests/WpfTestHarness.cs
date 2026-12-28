@@ -1,10 +1,8 @@
 using System;
 using System.Runtime.ExceptionServices;
 using System.Threading;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
+using System.Threading.Tasks;
 using System.Windows.Threading;
-using Ferry;
 
 namespace Ferry.Tests;
 
@@ -31,6 +29,47 @@ internal static class WpfTestHarness
         thread.Start();
         thread.Join();
 
+        if (error != null)
+        {
+            ExceptionDispatchInfo.Capture(error).Throw();
+        }
+    }
+
+    public static void RunInStaAsync(Func<Task> action, int timeoutMs = 30_000)
+    {
+        Exception? error = null;
+        var thread = new Thread(() =>
+        {
+            var dispatcher = Dispatcher.CurrentDispatcher;
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(dispatcher));
+            var frame = new DispatcherFrame();
+
+            async void Run()
+            {
+                try
+                {
+                    await action();
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                }
+                finally
+                {
+                    frame.Continue = false;
+                }
+            }
+
+            dispatcher.BeginInvoke(Run);
+            Dispatcher.PushFrame(frame);
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.IsBackground = true;
+        thread.Start();
+        if (!thread.Join(timeoutMs))
+        {
+            throw new TimeoutException($"STA async test did not complete within {timeoutMs} ms.");
+        }
         if (error != null)
         {
             ExceptionDispatchInfo.Capture(error).Throw();
@@ -64,53 +103,6 @@ internal static class WpfTestHarness
         if (error != null)
         {
             ExceptionDispatchInfo.Capture(error).Throw();
-        }
-    }
-
-    public static BitmapSource CreateBitmap(int width, int height)
-    {
-        var dpi = 96.0;
-        var pixelFormat = PixelFormats.Pbgra32;
-        var stride = width * 4;
-        var pixels = new byte[height * stride];
-        return BitmapSource.Create(width, height, dpi, dpi, pixelFormat, null, pixels, stride);
-    }
-
-    public sealed class TestSilhouetteSource : ThumbnailSilhouette.ISilhouetteSource
-    {
-        public bool IsDownloading { get; set; }
-        public int PixelWidth { get; private set; }
-        public int PixelHeight { get; private set; }
-        public int CompletedHookCount { get; private set; }
-        public int FailedHookCount { get; private set; }
-
-        private EventHandler? _completed;
-        private EventHandler? _failed;
-
-        public event EventHandler? Completed
-        {
-            add { _completed += value; CompletedHookCount++; }
-            remove { _completed -= value; CompletedHookCount--; }
-        }
-
-        public event EventHandler? Failed
-        {
-            add { _failed += value; FailedHookCount++; }
-            remove { _failed -= value; FailedHookCount--; }
-        }
-
-        public void SimulateComplete(int width, int height)
-        {
-            IsDownloading = false;
-            PixelWidth = width;
-            PixelHeight = height;
-            _completed?.Invoke(this, EventArgs.Empty);
-        }
-
-        public void SimulateFail()
-        {
-            IsDownloading = false;
-            _failed?.Invoke(this, EventArgs.Empty);
         }
     }
 }

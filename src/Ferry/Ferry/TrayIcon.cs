@@ -16,13 +16,13 @@ internal sealed class TrayIcon : IDisposable
 
     public bool Ok => _icon is not null;
 
-    public TrayIcon(string tooltip, Action onShow, Action onShowQr, Action onSendClipboard, Action onExit)
+    public TrayIcon(string tooltip, Action onShow, Action onConnectPhone, Action onSendClipboard, Action onExit)
     {
         try
         {
             var menu = new ContextMenuStrip();
             menu.Items.Add("Show Ferry", null, (_, _) => onShow());
-            menu.Items.Add("Show QR", null, (_, _) => onShowQr());
+            menu.Items.Add("Connect phone", null, (_, _) => onConnectPhone());
             menu.Items.Add("Send clipboard", null, (_, _) => onSendClipboard());
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, (_, _) => onExit());
@@ -36,7 +36,7 @@ internal sealed class TrayIcon : IDisposable
                 ContextMenuStrip = menu,
                 Visible = true,
             };
-            menu.Renderer = new PassageRenderer();
+            menu.Renderer = new FerryMenuRenderer();
             _icon.DoubleClick += (_, _) => onShow();
         }
         catch (Exception ex)
@@ -69,53 +69,40 @@ internal sealed class TrayIcon : IDisposable
         catch (Exception ex) { App.Log($"tray balloon failed: {ex.Message}"); }
     }
 
-    // The tray menu is the only part of Ferry that Windows Forms paints, and the
-    // default is a white strip with a grey gutter down its left edge — next to a
-    // Mica window in Passage ink it looks like a menu borrowed from another app.
-    //
-    // Every colour is read from the live palette at paint time rather than
-    // cached in a field, so the menu follows a theme switch the same way the
-    // WPF side does, with no wiring to App.ThemeChanged.
-    private static Color Token(string key, string fallback)
+    // Colours match the v3 page palette and read App.IsDark at paint time so
+    // the tray menu follows theme changes automatically.
+    private static Color Pick(string darkHex, string lightHex) =>
+        ColorTranslator.FromHtml(App.IsDark ? darkHex : lightHex);
+
+    private sealed class FerryMenuColors : ProfessionalColorTable
     {
-        if (System.Windows.Application.Current?.TryFindResource(key)
-            is System.Windows.Media.Color c)
-            return Color.FromArgb(c.A, c.R, c.G, c.B);
-        return ColorTranslator.FromHtml(fallback);
+        public FerryMenuColors() => UseSystemColors = false;
+
+        public override Color ToolStripDropDownBackground => Pick("#1a3429", "#eef5f0");
+        public override Color MenuBorder => Pick("#355246", "#b6cabd");
+
+        public override Color ImageMarginGradientBegin => Pick("#1a3429", "#eef5f0");
+        public override Color ImageMarginGradientMiddle => Pick("#1a3429", "#eef5f0");
+        public override Color ImageMarginGradientEnd => Pick("#1a3429", "#eef5f0");
+
+        public override Color MenuItemSelected => Pick("#27493a", "#d5e4da");
+        public override Color MenuItemSelectedGradientBegin => Pick("#27493a", "#d5e4da");
+        public override Color MenuItemSelectedGradientEnd => Pick("#27493a", "#d5e4da");
+        public override Color MenuItemBorder => Pick("#27493a", "#d5e4da");
+
+        public override Color SeparatorDark => Pick("#2e4b3f", "#c0d2c6");
+        public override Color SeparatorLight => Pick("#2e4b3f", "#c0d2c6");
     }
 
-    private sealed class PassageColors : ProfessionalColorTable
+    private sealed class FerryMenuRenderer : ToolStripProfessionalRenderer
     {
-        public PassageColors() => UseSystemColors = false;
-
-        public override Color ToolStripDropDownBackground => Token("SurfaceColor", "#161D1B");
-        public override Color MenuBorder => Token("BorderHiColor", "#3B4A45");
-
-        // The image margin is the gutter WinForms reserves for item icons.
-        // Ferry has none, so it is painted flat with the menu ground instead of
-        // showing as a stripe.
-        public override Color ImageMarginGradientBegin => Token("SurfaceColor", "#161D1B");
-        public override Color ImageMarginGradientMiddle => Token("SurfaceColor", "#161D1B");
-        public override Color ImageMarginGradientEnd => Token("SurfaceColor", "#161D1B");
-
-        public override Color MenuItemSelected => Token("Surface3Color", "#222D29");
-        public override Color MenuItemSelectedGradientBegin => Token("Surface3Color", "#222D29");
-        public override Color MenuItemSelectedGradientEnd => Token("Surface3Color", "#222D29");
-        public override Color MenuItemBorder => Token("Surface3Color", "#222D29");
-
-        public override Color SeparatorDark => Token("BorderColor", "#2B3733");
-        public override Color SeparatorLight => Token("BorderColor", "#2B3733");
-    }
-
-    private sealed class PassageRenderer : ToolStripProfessionalRenderer
-    {
-        public PassageRenderer() : base(new PassageColors()) { }
+        public FerryMenuRenderer() : base(new FerryMenuColors()) { }
 
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
             e.TextColor = e.Item?.Enabled == false
-                ? Token("FaintColor", "#84918C")
-                : Token("InkColor", "#ECF1EE");
+                ? Pick("#97b5a5", "#3a584b")
+                : Pick("#d6e5dc", "#0b2a1f");
             base.OnRenderItemText(e);
         }
     }

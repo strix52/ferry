@@ -1,4 +1,5 @@
 using System.IO;
+using System.Reflection;
 using System.Windows;
 using Ferry.Server;
 
@@ -6,36 +7,19 @@ namespace Ferry;
 
 public partial class App : Application
 {
-    // Windows theme, as last applied. Windows (not Ferry) owns this choice;
-    // WindowEffects reads it to pick the DWM caption colour, and the flag is
-    // static so a window created later still gets the right chrome.
     public static bool IsDark { get; private set; }
-
     public static new string ThemeMode { get; private set; } = "system";
+    public static string? SavedThemeMode { get; private set; }
+    public static string ThemeBg { get; private set; } = HostPreferences.DefaultDarkBg;
 
-    // Raised on the UI thread after the palette has been swapped, so open
-    // windows can re-apply the non-WPF parts of their chrome.
     public static event Action? ThemeChanged;
 
-    private bool _themeApplied;
-
-    public static void SetThemeMode(string mode)
-    {
-        ThemeMode = mode.ToLowerInvariant();
-        if (Current is App app)
-        {
-            var dark = ThemeMode switch
-            {
-                "dark" => true,
-                "light" => false,
-                _ => DetectDark(),
-            };
-            app.ApplyTheme(dark, force: true);
-        }
-    }
-
+    public static string VersionString { get; } = ResolveVersion();
     public static string? StartupWarning { get; private set; }
     public static bool StartInTray { get; private set; }
+    public static bool ServerFailed { get; private set; }
+    public static string PublicDir { get; private set; } = "";
+
     internal static bool ShouldStartInTray(IEnumerable<string> args) =>
         !args.Contains("--show-window", StringComparer.OrdinalIgnoreCase);
 
@@ -47,7 +31,8 @@ public partial class App : Application
         ListenOnLan = Environment.GetEnvironmentVariable("FERRY_LOOPBACK_ONLY") != "1",
     };
 
-    private Ferry.Server.FerryServerInstance? _server;
+    private FerryServerInstance? _server;
+    private FerryServerConfig? _serverConfig;
     private SingleInstance? _instance;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -69,43 +54,31 @@ public partial class App : Application
         _ = Task.Run(() => SessionFiles.RemoveOldSessions(SessionFiles.DefaultRoot));
 
         var dataDir = FerryPaths.ResolveDataDirectory();
-
-        var envPublicDir = Environment.GetEnvironmentVariable("FERRY_PUBLIC_DIR");
-        string publicDir;
-        if (!string.IsNullOrEmpty(envPublicDir))
+        PublicDir = ResolvePublicDirectory();
+        if (!Directory.Exists(PublicDir))
         {
-            publicDir = Path.GetFullPath(envPublicDir);
-        }
-        else
-        {
-            var appPublic = Path.Combine(AppContext.BaseDirectory, "public");
-            var cwdPublic = Path.Combine(Directory.GetCurrentDirectory(), "public");
-            publicDir = Directory.Exists(appPublic) ? appPublic : cwdPublic;
+            Log($"public dir missing: {PublicDir}");
+            StartupWarning = $"Phone client missing: {PublicDir}";
         }
 
-        if (!Directory.Exists(publicDir))
-        {
-            Log($"public dir missing: {publicDir}");
-            StartupWarning = $"Phone client missing: {publicDir}";
-        }
-
-        var config = CreateServerConfig(port, dataDir, publicDir);
+        _serverConfig = CreateServerConfig(port, dataDir, PublicDir);
 
         try
         {
-            _server = Task.Run(() => Ferry.Server.FerryServerInstance.StartAsync(config)).GetAwaiter().GetResult();
+            _server = Task.Run(() => FerryServerInstance.StartAsync(_serverConfig)).GetAwaiter().GetResult();
+            ServerFailed = false;
             Log($"server started on port {port}");
         }
         catch (Exception ex)
         {
+            ServerFailed = true;
             Log($"server start failed: {ex.Message}");
             StartupWarning ??= $"Server start failed: {ex.Message}";
         }
 
-        ApplyTheme(DetectDark());
-        // Windows raises this off the UI thread whenever the user flips
-        // light/dark (among other things), so the app follows the system live
-        // instead of only at launch.
+        var prefs = HostPreferences.Load(null, DetectDark);
+        ApplyThemeState(prefs.Mode, prefs.Dark, prefs.Bg);
+
         Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         DispatcherUnhandledException += (_, args) =>
         {
@@ -119,12 +92,14 @@ public partial class App : Application
             Log($"unobserved-task: {args.Exception}");
             args.SetObserved();
         };
+
         base.OnStartup(e);
         var window = new MainWindow();
         MainWindow = window;
         if (StartInTray)
         {
-            // Create the HWND (and tray icon) without ever showing the window.
+            // Create the HWND (and tray icon) without ever showing the window
+            // or creating the WebView2 control.
             new System.Windows.Interop.WindowInteropHelper(window).EnsureHandle();
             if (window.HasTrayIcon) window.StartBoot();
             else window.Show(); // Without a tray icon the window is the only exit path.
@@ -133,24 +108,94 @@ public partial class App : Application
         {
             window.Show();
         }
-        _instance.OnShowRequested(() => Dispatcher.BeginInvoke(window.ShowAndActivate));
+        _instance.OnShowRequested(() => Dispatcher.BeginInvoke(() => window.ShowAndActivate()));
     }
 
-    public bool TryGetLocalFilePath(int messageId, out string path)
+    public async Task<bool> TryRestartServerAsync()
+    {
+        if (_server is not null)
+        {
+            ServerFailed = false;
+            return true;
+        }
+        if (_serverConfig is null) return false;
+
+        try
+        {
+            _server = await Task.Run(() => FerryServerInstance.StartAsync(_serverConfig));
+            ServerFailed = false;
+            StartupWarning = null;
+            Log($"server restarted on port {_serverConfig.Port}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ServerFailed = true;
+            Log($"server restart failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    public bool TryGetLocalFilePath(int messageId, out string path) =>
+        TryGetLocalFile(messageId, out path, out _);
+
+    internal bool TryGetLocalFile(int messageId, out string path, out string? filename)
     {
         path = "";
+        filename = null;
         var database = _server?.Database;
         if (database is null) return false;
 
         var row = database.GetMessage(messageId);
-        return row is { Kind: "file", Deleted: false }
-            && FerryPaths.TryResolveStoredFile(database.FilesDir, row.StoredName, out path);
+        if (row is not { Kind: "file", Deleted: false }) return false;
+        if (!FerryPaths.TryResolveStoredFile(database.FilesDir, row.StoredName, out path)) return false;
+
+        filename = row.Filename;
+        return true;
+    }
+
+    internal static void SetHostTheme(string mode, bool dark, string bg)
+    {
+        ApplyThemeState(mode, dark, bg);
+    }
+
+    internal static bool DetectDark()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            if (key?.GetValue("AppsUseLightTheme") is int v) return v == 0;
+        }
+        catch (Exception ex) { Log($"theme detect failed: {ex.Message}"); }
+        return false;
+    }
+
+    private static void ApplyThemeState(string? savedMode, bool dark, string bg)
+    {
+        SavedThemeMode = savedMode;
+        ThemeMode = (savedMode ?? "system").ToLowerInvariant();
+        IsDark = dark;
+        ThemeBg = bg;
+        ThemeChanged?.Invoke();
+    }
+
+    private void OnUserPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category != Microsoft.Win32.UserPreferenceCategory.General) return;
+        if (ThemeMode == "system")
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                var dark = DetectDark();
+                if (dark != IsDark)
+                    ApplyThemeState(SavedThemeMode, dark, HostPreferences.DefaultBg(dark));
+            });
+        }
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
-        // A launch from here on waits for the port instead of signalling a
-        // window that is about to disappear.
         _instance?.StopListening();
         if (_server != null)
         {
@@ -169,55 +214,33 @@ public partial class App : Application
             }
         }
 
-        // SystemEvents holds the handler in a static list on a background
-        // thread; leaving it hooked keeps the app object alive past shutdown.
         Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         _instance?.Dispose();
         base.OnExit(e);
     }
 
-    private void OnUserPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+    private static string ResolvePublicDirectory()
     {
-        if (e.Category != Microsoft.Win32.UserPreferenceCategory.General) return;
-        if (ThemeMode == "system")
-        {
-            Dispatcher.BeginInvoke(() => ApplyTheme(DetectDark()));
-        }
+        var envPublicDir = Environment.GetEnvironmentVariable("FERRY_PUBLIC_DIR");
+        if (!string.IsNullOrEmpty(envPublicDir))
+            return Path.GetFullPath(envPublicDir);
+
+        var appPublic = Path.Combine(AppContext.BaseDirectory, "public");
+        var cwdPublic = Path.Combine(Directory.GetCurrentDirectory(), "public");
+        return Directory.Exists(appPublic) ? appPublic : cwdPublic;
     }
 
-    // Reads Settings > Personalization > Colors. A missing key (fresh
-    // profiles, some RDP sessions) falls back to light.
-    private static bool DetectDark()
+    private static string ResolveVersion()
     {
-        try
+        var info = Assembly.GetExecutingAssembly()
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(info))
         {
-            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
-                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-            if (key?.GetValue("AppsUseLightTheme") is int v) return v == 0;
+            var plus = info.IndexOf('+');
+            return plus > 0 ? info[..plus] : info;
         }
-        catch (Exception ex) { Log($"theme detect failed: {ex.Message}"); }
-        return false;
-    }
-
-    public void ApplyTheme(bool dark, bool force = false)
-    {
-        if (!force && _themeApplied && dark == IsDark) return;
-        try
-        {
-            var dict = new ResourceDictionary
-            {
-                Source = new Uri(dark ? "Themes/Dark.xaml" : "Themes/Light.xaml", UriKind.Relative),
-            };
-            // Replace the palette in place. Clearing the collection would take
-            // the control library with it and leave every control unstyled.
-            if (Resources.MergedDictionaries.Count > 0) Resources.MergedDictionaries[0] = dict;
-            else Resources.MergedDictionaries.Add(dict);
-            IsDark = dark;
-            _themeApplied = true;
-            Log(dark ? "theme dark" : "theme light");
-            ThemeChanged?.Invoke();
-        }
-        catch (Exception ex) { Log($"theme apply failed: {ex.Message}"); }
+        var ver = Assembly.GetExecutingAssembly().GetName().Version;
+        return ver is null ? "0.17.0" : $"{ver.Major}.{ver.Minor}.{ver.Build}";
     }
 
     public static void Log(string message)
