@@ -1,5 +1,4 @@
 using System.Text.Json.Serialization;
-using System.Windows.Media.Imaging;
 
 namespace Ferry;
 
@@ -28,11 +27,6 @@ public sealed record FerryMessage(
     public bool ShowThumb => CanAct && IsImage;
 
     public string DownloadUrl => $"{FerryEndpoint.BaseAddress}/api/download/{Id}";
-
-    // Decoded lazily and shared through ThumbnailCache so that re-fetching the
-    // thread does not re-download every image. Null when there is nothing to
-    // show or the codec refused the bytes.
-    public BitmapImage? Thumb => ShowThumb ? ThumbnailCache.Get(Id, DownloadUrl) : null;
 
     public string Extension =>
         Filename?.Contains('.') == true

@@ -1,9 +1,12 @@
-using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
-using System.Text;
+using System.Runtime.InteropServices;
 using System.Windows;
-using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
 namespace Ferry;
@@ -13,45 +16,77 @@ internal sealed record MainWindowLaunchOptions
     public static readonly MainWindowLaunchOptions Default = new();
 
     public DeviceIdentity? Device { get; init; }
-    public string? DraftPath { get; init; }
-    public string? LastReadPath { get; init; }
+    public string? DevicePath { get; init; }
+    public string? HostPreferencesPath { get; init; }
+    public string? WebViewUserDataFolder { get; init; }
     public string? BaseAddress { get; init; }
+    public string? PublicDir { get; init; }
     public string? SessionFilesRoot { get; init; }
+    public bool? ServerFailed { get; init; }
+    public Func<Task<bool>>? RestartServerAsync { get; init; }
+    public Func<int, (bool Found, string Path, string? Filename)>? ResolveLocalFile { get; init; }
     public bool EnableTrayAndHotkeys { get; init; } = true;
     public bool EnableAutoBoot { get; init; } = true;
-    public bool EnableDraftPersistence { get; init; } = true;
     public bool EnableChromeEffects { get; init; } = true;
+    public TimeSpan? SuspendDelay { get; init; }
+    public TimeSpan? DisposeDelay { get; init; }
+    public TimeSpan? ReadyRevealTimeout { get; init; }
 }
 
-public partial class MainWindow : Window
+public partial class MainWindow : Window, IHostActions
 {
-    internal const bool UseMicaBackdrop = false;
-    private readonly DeviceIdentity _device;
-    private readonly ObservableCollection<object> _thread = new();
-    private readonly CancellationTokenSource _cts = new();
-    private readonly TransferQueue _transfers;
-    private readonly SessionFiles _sessionFiles;
-    private FerryClient _client = null!;
+    private const string WebView2DownloadUrl = "https://developer.microsoft.com/microsoft-edge/webview2/";
+    private const int FrameResizeStripPx = 5;
 
-    private readonly System.Windows.Threading.DispatcherTimer _draftDebounce = new() { Interval = TimeSpan.FromMilliseconds(500) };
-    private readonly string _draftPath;
-    private int _lastReadId;
-    private readonly string _lastReadPath;
+    private const ModifierKeys SummonMods = ModifierKeys.Control | ModifierKeys.Alt;
+    private const ModifierKeys LegacySendMods = SummonMods | ModifierKeys.Shift;
+    private const Key SummonKey = Key.F;
+    private const Key SendClipboardKey = Key.V;
+
+    private static readonly TimeSpan NotifyQuietPeriod = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan NotifyMaxHold = TimeSpan.FromSeconds(15);
+
+    private readonly string _devicePath;
+    private readonly string _hostPrefsPath;
+    private readonly string _baseAddress;
+    private readonly string _publicDir;
     private readonly bool _enableTrayAndHotkeys;
     private readonly bool _enableAutoBoot;
-    private readonly bool _enableDraftPersistence;
     private readonly bool _enableChromeEffects;
-    private bool _bootStarted;
+    private readonly Func<Task<bool>> _restartServerAsync;
+    private readonly Func<int, (bool Found, string Path, string? Filename)> _resolveLocalFile;
 
-    private readonly ObservableCollection<FerryMessage> _pinnedMessages = new();
-    private bool _pinsExpanded;
-    private SettingsWindow? _settingsWindow;
-    private MediaWindow? _mediaWindow;
-    private Point _dragStartPoint;
-    private volatile int _press;
-    private FerryMessage? _dragCandidate;
-    private IReadOnlyList<FerryMessage> _allMessages = Array.Empty<FerryMessage>();
-    private string _filterTerm = string.Empty;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly SessionFiles _sessionFiles;
+    private readonly TransferQueue _transfers;
+    private readonly FerryClient _client;
+    private readonly HostBridge _bridge;
+    private readonly WebHost _webHost;
+
+    private DeviceIdentity _device;
+    private HostThemeState _theme;
+    private HotkeyManager? _hotkeys;
+    private TrayIcon? _tray;
+    private HwndSource? _hwndSource;
+    private CancellationTokenSource? _watchCts;
+
+    private bool _bootStarted;
+    private bool _watchRunning;
+    private bool _exiting;
+    private bool _saidWhereItWent;
+    private bool _keyTaken;
+    private bool _pendingFocusOnShow;
+    private bool _pendingSettingsOnShow;
+    private WebHostFailure? _currentFailure;
+
+    private readonly List<FerryMessage> _notifyBatch = [];
+    private DateTime _notifyBatchStarted;
+    private DispatcherTimer? _notifyTimer;
+    private bool _notifyTimerHooked;
+
+    internal bool HasTrayIcon => _tray is { Ok: true };
+    internal bool KeyTaken => _keyTaken;
+    internal WebHost WebHost => _webHost;
 
     public MainWindow() : this(null)
     {
@@ -60,346 +95,178 @@ public partial class MainWindow : Window
     internal MainWindow(MainWindowLaunchOptions? options)
     {
         options ??= MainWindowLaunchOptions.Default;
-        _device = options.Device ?? DeviceIdentity.LoadOrCreate();
-        _draftPath = options.DraftPath ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Ferry", "draft.txt");
-        _lastReadPath = options.LastReadPath ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Ferry", "last_read.txt");
+
+        _devicePath = options.DevicePath ?? DeviceIdentity.DefaultPath;
+        _hostPrefsPath = options.HostPreferencesPath ?? HostPreferences.DefaultPath;
+        _device = options.Device ?? DeviceIdentity.LoadOrCreate(_devicePath);
+        _baseAddress = (options.BaseAddress ?? FerryEndpoint.BaseAddress).TrimEnd('/');
+        _publicDir = options.PublicDir ?? App.PublicDir;
         _enableTrayAndHotkeys = options.EnableTrayAndHotkeys;
         _enableAutoBoot = options.EnableAutoBoot;
-        _enableDraftPersistence = options.EnableDraftPersistence;
         _enableChromeEffects = options.EnableChromeEffects;
-        _sessionFiles = new SessionFiles(options.SessionFilesRoot ?? SessionFiles.DefaultRoot);
-        _transfers = new TransferQueue(RunTransferAsync, UpdateTransferRow, OnTransferFinished, _cts.Token);
 
-        InitializeComponent();
-        if (_enableDraftPersistence)
+        _restartServerAsync = options.RestartServerAsync ?? (() =>
+            Application.Current is App app ? app.TryRestartServerAsync() : Task.FromResult(false));
+        _resolveLocalFile = options.ResolveLocalFile ?? (id =>
         {
-            LoadLastReadId();
-        }
+            if (Application.Current is App app && app.TryGetLocalFile(id, out var path, out var filename))
+                return (true, path, filename);
+            return (false, "", null);
+        });
 
-        var baseAddress = options.BaseAddress ?? FerryEndpoint.BaseAddress;
-        _client = new FerryClient(App.Log, baseAddress)
+        _theme = HostPreferences.Load(_hostPrefsPath, App.DetectDark);
+        _sessionFiles = new SessionFiles(options.SessionFilesRoot ?? SessionFiles.DefaultRoot);
+        _transfers = new TransferQueue(RunTransferAsync, () => { }, OnTransferFinished, _cts.Token);
+        _client = new FerryClient(App.Log, _baseAddress)
         {
             SenderId = _device.Id,
             SenderName = _device.Name,
         };
-        ThreadList.ItemsSource = _thread;
-        PinnedItemsList.ItemsSource = _pinnedMessages;
 
-        if (_enableDraftPersistence)
+        var serverFailed = options.ServerFailed ?? App.ServerFailed;
+        InitializeComponent();
+
+        ApplyWindowBackground(_theme.Bg);
+        UpdateFramePadding();
+
+        var webConfig = new WebHostConfig
         {
-            SetUpDraftPersistence();
-        }
+            ServerOrigin = _baseAddress,
+            PublicDir = _publicDir,
+            UserDataFolder = options.WebViewUserDataFolder ?? WebHostConfig.DefaultUserDataFolder,
+            SuspendDelay = options.SuspendDelay ?? TimeSpan.FromSeconds(30),
+            DisposeDelay = options.DisposeDelay ?? TimeSpan.FromMinutes(30),
+            ReadyRevealTimeout = options.ReadyRevealTimeout ?? TimeSpan.FromMilliseconds(2500),
+        };
 
-        // Chrome first: the HWND does not exist until SourceInitialized, and
-        // DWM needs one. App.ThemeChanged re-runs it because the caption
-        // colour and the border live outside WPF and do not follow a palette
-        // swap on their own.
+        // Bridge queries WebHost.AllowedOrigin so https://ferry.invalid counts
+        // as own origin only while in the serverFailed state.
+        WebHost? webHost = null;
+        _bridge = new HostBridge(this, () => webHost?.AllowedOrigin ?? _baseAddress, App.Log);
+        _webHost = webHost = new WebHost(
+            WebContainer,
+            _bridge,
+            webConfig,
+            _theme.Bg,
+            serverFailed,
+            BuildInitPayload,
+            OpenExternalUri,
+            ShowFailurePanel,
+            App.Log);
+
+        FallbackPrimaryButton.Click += async (_, _) => await OnFallbackPrimaryClickAsync();
+        FallbackBrowserButton.Click += (_, _) => OpenExternalUri(new Uri(_baseAddress + "/"));
+        FallbackCloseButton.Click += (_, _) => Close();
+
         SourceInitialized += (_, _) =>
         {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            _hwndSource = HwndSource.FromHwnd(hwnd);
+            _hwndSource?.AddHook(WindowProc);
+
             if (_enableChromeEffects)
-            {
                 ApplyChrome();
-            }
-            // Both need the HWND: RegisterHotKey hangs the hotkeys off it, and
-            // the tray icon is only worth creating if the window can be hidden.
             if (_enableTrayAndHotkeys)
-            {
                 SetUpTrayAndHotkeys();
-            }
         };
 
         if (_enableChromeEffects)
+            App.ThemeChanged += OnAppThemeChanged;
+
+        StateChanged += (_, _) => UpdateFramePadding();
+        Activated += (_, _) => _webHost.SendActive(true);
+        Deactivated += (_, _) => _webHost.SendActive(false);
+
+        IsVisibleChanged += (_, _) =>
         {
-            App.ThemeChanged += ApplyChrome;
-        }
+            if (IsVisible)
+            {
+                var focus = _pendingFocusOnShow || IsActive;
+                var settings = _pendingSettingsOnShow;
+                _pendingFocusOnShow = false;
+                _pendingSettingsOnShow = false;
+                _ = _webHost.OnWindowShownAsync(sendFocus: focus, openSettings: settings);
+            }
+            else
+            {
+                _webHost.OnWindowHidden();
+            }
+        };
 
         Closing += MainWindow_Closing;
-        StateChanged += (_, _) => UpdateMaxGlyph();
-        MinButton.Click += (_, _) => WindowState = WindowState.Minimized;
-        MaxButton.Click += (_, _) => WindowState =
-            WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
-        CloseButton.Click += (_, _) => Close();
 
         if (_enableAutoBoot)
-        {
             Loaded += (_, _) => StartBoot();
-        }
 
         Closed += (_, _) =>
         {
-            if (_enableDraftPersistence)
-            {
-                SaveDraftNow();
-            }
             if (_enableChromeEffects)
-            {
-                App.ThemeChanged -= ApplyChrome;
-            }
-            // Unregister before the HWND goes: hotkeys outlive a leaked window
-            // and the tray icon outlives the process that drew it.
+                App.ThemeChanged -= OnAppThemeChanged;
+            _hwndSource?.RemoveHook(WindowProc);
+            _hwndSource = null;
+            _notifyTimer?.Stop();
             _hotkeys?.Dispose();
             _tray?.Dispose();
+            _webHost.Dispose();
+            _watchCts?.Cancel();
+            _watchCts?.Dispose();
             _cts.Cancel();
             _client.Dispose();
             _sessionFiles.Dispose();
         };
-        Composer.TextChanged += (_, _) => SendButton.IsEnabled = !string.IsNullOrWhiteSpace(Composer.Text);
-        SendButton.Click += async (_, _) => await SendAsync();
-        ConnectButton.Click += (_, _) => new ConnectWindow { Owner = this }.ShowDialog();
-        SettingsButton.Click += (_, _) => OpenSettings();
-        // The full thread, not the filtered view: the gallery is the way back
-        // to old pictures, so a filter left in the box must not hide them.
-        MediaButton.Click += (_, _) => OpenMedia();
-        PinnedToggle.Click += (_, _) => TogglePinned();
-        FilterBox.TextChanged += (_, _) =>
-        {
-            _filterTerm = FilterBox.Text;
-            ApplyThread(FilterMessages(_allMessages));
-        };
-        FilterBox.KeyDown += (_, e) =>
-        {
-            if (e.Key == System.Windows.Input.Key.Escape)
-            {
-                e.Handled = true;
-                HideFilter();
-            }
-        };
-        PreviewKeyDown += (_, e) =>
-        {
-            if (e.Key == System.Windows.Input.Key.F &&
-                System.Windows.Input.Keyboard.Modifiers == System.Windows.Input.ModifierKeys.Control)
-            {
-                e.Handled = true;
-                ShowFilter();
-            }
-            else if (e.Key == System.Windows.Input.Key.Escape && FilterBox.Visibility == Visibility.Visible)
-            {
-                e.Handled = true;
-                HideFilter();
-            }
-        };
-        ThreadList.KeyDown += (_, e) =>
-        {
-            if (e.Key == System.Windows.Input.Key.C &&
-                System.Windows.Input.Keyboard.Modifiers.HasFlag(System.Windows.Input.ModifierKeys.Control))
-                CopySelectedText();
-            else if (e.Key == System.Windows.Input.Key.Delete)
-            {
-                e.Handled = true;
-                _ = DeleteSelectedAsync();
-            }
-        };
-        ThreadList.SelectionChanged += (_, _) => UpdateSelectionBar();
-        ThreadList.PreviewMouseRightButtonDown += ThreadList_PreviewRightDown;
-        ThreadList.PreviewMouseLeftButtonDown += ThreadList_PreviewMouseLeftButtonDown;
-        ThreadList.MouseMove += ThreadList_MouseMove;
-        ThreadList.ContextMenuOpening += (_, e) =>
-        {
-            // Nothing to act on: suppress the menu rather than show three
-            // greyed-out rows.
-            var selectedMsgs = ThreadList.SelectedItems.OfType<FerryMessage>().ToList();
-            if (selectedMsgs.Count == 0) { e.Handled = true; return; }
-            CopyMenuItem.IsEnabled = SelectedTexts().Any();
-            var first = selectedMsgs[0];
-            PinMenuItem.Header = first.PinnedAt.HasValue ? "Unpin" : "Pin";
-        };
-        PinMenuItem.Click += async (_, _) => await TogglePinSelectedAsync();
-        CopyMenuItem.Click += (_, _) => CopySelectedText();
-        DeleteMenuItem.Click += async (_, _) => await DeleteSelectedAsync();
-        SelectionCopyButton.Click += (_, _) => CopySelectedText();
-        SelectionDeleteButton.Click += async (_, _) => await DeleteSelectedAsync();
-        SelectionClearButton.Click += (_, _) => ThreadList.SelectedItems.Clear();
-        Composer.PreviewKeyDown += async (_, e) =>
-        {
-            if (e.Key == System.Windows.Input.Key.Enter)
-            {
-                if (System.Windows.Input.Keyboard.Modifiers.HasFlag(System.Windows.Input.ModifierKeys.Shift))
-                    return; // Shift+Enter inserts newline
-
-                e.Handled = true;
-                if (!string.IsNullOrWhiteSpace(Composer.Text))
-                {
-                    await SendAsync();
-                }
-                return;
-            }
-            if (e.Key == System.Windows.Input.Key.V &&
-                System.Windows.Input.Keyboard.Modifiers.HasFlag(System.Windows.Input.ModifierKeys.Control) &&
-                await PasteNonTextAsync() is not null)
-            {
-                e.Handled = true;
-            }
-        };
-        AttachButton.Click += async (_, _) => await PickAndUploadAsync();
-        CancelTransferButton.Click += (_, _) =>
-        {
-            if (_transfers.Current is not null) _transfers.CancelCurrent();
-            else _transfers.DiscardFailed();
-        };
-        RetryButton.Click += async (_, _) => await _transfers.RetryFailedAsync();
     }
 
-    private void SetUpDraftPersistence()
-    {
-        try
-        {
-            if (File.Exists(_draftPath))
-            {
-                var text = File.ReadAllText(_draftPath);
-                if (!string.IsNullOrEmpty(text))
-                {
-                    Composer.Text = text;
-                    Composer.CaretIndex = Composer.Text.Length;
-                }
-            }
-        }
-        catch (IOException) { }
-
-        _draftDebounce.Tick += (_, _) =>
-        {
-            _draftDebounce.Stop();
-            SaveDraftNow();
-        };
-        Composer.TextChanged += (_, _) =>
-        {
-            _draftDebounce.Stop();
-            _draftDebounce.Start();
-        };
-    }
-
-    private void SaveDraftNow()
-    {
-        try
-        {
-            var text = Composer.Text;
-            var dir = Path.GetDirectoryName(_draftPath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            if (string.IsNullOrEmpty(text))
-            {
-                if (File.Exists(_draftPath)) File.Delete(_draftPath);
-            }
-            else
-            {
-                File.WriteAllText(_draftPath, text);
-            }
-        }
-        catch (IOException) { }
-    }
-
-    private void ClearDraft()
-    {
-        _draftDebounce.Stop();
-        try
-        {
-            if (File.Exists(_draftPath)) File.Delete(_draftPath);
-        }
-        catch (IOException) { }
-    }
-
-    private void LoadLastReadId()
-    {
-        try
-        {
-            if (File.Exists(_lastReadPath) && int.TryParse(File.ReadAllText(_lastReadPath).Trim(), out var id))
-            {
-                _lastReadId = id;
-            }
-        }
-        catch (IOException) { }
-    }
-
-    private void SaveLastReadId(int id)
-    {
-        if (id <= _lastReadId) return;
-        _lastReadId = id;
-        try
-        {
-            var dir = Path.GetDirectoryName(_lastReadPath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(_lastReadPath, id.ToString());
-        }
-        catch (IOException) { }
-    }
-
-    // A fresh database restarts ids at 1. A stored read position from the previous
-    // database is then above every id in the thread, so nothing would ever read as
-    // new. Treat "newest id is below what we have read" as a reset.
-    private void ResetLastReadIfThreadRewound(int newestId)
-    {
-        if (_lastReadId <= newestId) return;
-        _lastReadId = 0;
-        try
-        {
-            var dir = Path.GetDirectoryName(_lastReadPath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(_lastReadPath, "0");
-        }
-        catch (IOException) { }
-    }
-
-    // Everything about the frame that WPF cannot express. Safe to call more
-    // than once; it is re-run on every theme change.
-    private void ApplyChrome()
-    {
-        if (new System.Windows.Interop.WindowInteropHelper(this).Handle == IntPtr.Zero) return;
-        WindowEffects.Apply(this, App.IsDark, useMica: UseMicaBackdrop);
-        if (System.Windows.Shell.WindowChrome.GetWindowChrome(this) is { } chrome)
-            chrome.GlassFrameThickness = new Thickness(0);
-        // Border.BackgroundProperty, not the Control.BackgroundProperty that
-        // this Window would otherwise resolve: they are different properties.
-        Backdrop.SetResourceReference(Border.BackgroundProperty, "Bg");
-    }
-
-    private HotkeyManager? _hotkeys;
-    private TrayIcon? _tray;
-    private ConnectWindow? _trayConnectWindow;
-    private bool _exiting;
-    private bool _saidWhereItWent;
-    private readonly List<FerryMessage> _notifyBatch = [];
-    private DateTime _notifyBatchStarted;
-    private DispatcherTimer? _notifyTimer;
-    private bool _notifyTimerHooked;
-
-    internal bool HasTrayIcon => _tray is { Ok: true };
+    private WebHostInitPayload BuildInitPayload() => new(
+        _device,
+        App.VersionString,
+        _keyTaken,
+        _webHost.ServerFailed,
+        _theme.Mode);
 
     internal void StartBoot()
     {
         if (!_enableAutoBoot || _bootStarted) return;
         _bootStarted = true;
-        _ = BootAsync();
+        ToastRegistration.Ensure();
+        if (!_webHost.ServerFailed)
+            StartWatchLoop();
     }
 
-    private const System.Windows.Input.ModifierKeys SummonMods =
-        System.Windows.Input.ModifierKeys.Control | System.Windows.Input.ModifierKeys.Alt;
-    private const System.Windows.Input.ModifierKeys SendMods =
-        SummonMods | System.Windows.Input.ModifierKeys.Shift;
-    private const System.Windows.Input.Key HotkeyKey = System.Windows.Input.Key.F;
+    private void StartWatchLoop()
+    {
+        if (_watchRunning || _cts.IsCancellationRequested) return;
+        _watchRunning = true;
+        _watchCts?.Dispose();
+        _watchCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        _ = WatchLoopAsync(_watchCts.Token);
+    }
+
+    private void RestartWatchLoop()
+    {
+        if (!_watchRunning) return;
+        _watchCts?.Cancel();
+        _watchCts?.Dispose();
+        _watchCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        _ = WatchLoopAsync(_watchCts.Token);
+    }
 
     private void SetUpTrayAndHotkeys()
     {
-        _tray = new TrayIcon("Ferry", Summon, ShowTrayQr, () => _ = SendClipboardAsync(), ExitApp);
-        if (_tray.Ok)
-            CloseButton.ToolTip =
-                $"Hide · {HotkeyManager.Describe(SummonMods, HotkeyKey)} to restore";
+        _tray = new TrayIcon(
+            "Ferry",
+            onShow: () => ShowAndActivate(),
+            onConnectPhone: () => ShowAndActivate(openSettings: true),
+            onSendClipboard: () => _ = SendClipboardAsync(),
+            onExit: ExitApp);
 
         _hotkeys = new HotkeyManager(this);
-        var summon = _hotkeys.TryRegister(SummonMods, HotkeyKey, Summon);
-        var send = _hotkeys.TryRegister(SendMods, HotkeyKey, () => _ = SendClipboardAsync());
-        // Another app holding a combination is normal and permanent for the
-        // session; say which one went missing rather than failing silently.
-        if (!summon || !send)
-        {
-            var taken = !summon
-                ? HotkeyManager.Describe(SummonMods, HotkeyKey)
-                : HotkeyManager.Describe(SendMods, HotkeyKey);
-            FlashStatus($"Hotkey {taken} is held by another app.");
-        }
+        _hotkeys.TryRegister(SummonMods, SummonKey, Summon);
+        var sendV = _hotkeys.TryRegister(SummonMods, SendClipboardKey, () => _ = SendClipboardAsync());
+        _keyTaken = !sendV;
+        // Legacy shortcut stays active silently; keyTaken reports only Ctrl+Alt+V.
+        _hotkeys.TryRegister(LegacySendMods, SummonKey, () => _ = SendClipboardAsync());
     }
 
-    // Ctrl+Alt+F: bring Ferry to the front, or put it away if it is already
-    // there. One key for both directions beats two to remember.
     private void Summon()
     {
         if (IsVisible && IsActive)
@@ -410,37 +277,314 @@ public partial class MainWindow : Window
         ShowAndActivate();
     }
 
-    internal void ShowAndActivate()
+    internal void ShowAndActivate(bool openSettings = false)
     {
-        Show();
-        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        var wasVisible = IsVisible;
+        if (!wasVisible)
+        {
+            _pendingFocusOnShow = true;
+            _pendingSettingsOnShow = openSettings;
+            Show();
+        }
+        if (WindowState == WindowState.Minimized)
+            WindowState = WindowState.Normal;
+
         Activate();
-        // Windows only grants foreground rights to the thread that owns the
-        // hotkey for an instant; the Topmost flip makes the window surface even
-        // when Activate alone would just flash the taskbar button.
+        // Windows only grants foreground rights to the hotkey thread briefly;
+        // the Topmost flip brings the window up even when Activate only flashes.
         Topmost = true;
         Topmost = false;
-        Composer.Focus();
+
+        if (wasVisible)
+            _ = _webHost.OnWindowShownAsync(sendFocus: true, openSettings: openSettings);
     }
 
-    private void ShowTrayQr()
+    private void ExitApp()
     {
-        if (_trayConnectWindow is { IsVisible: true } existing)
+        _exiting = true;
+        Close();
+    }
+
+    private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        if (_exiting || _tray is not { Ok: true }) return;
+        e.Cancel = true;
+        Hide();
+        if (_saidWhereItWent) return;
+        _saidWhereItWent = true;
+        _tray.Notify("Ferry is still running",
+            $"{HotkeyManager.Describe(SummonMods, SummonKey)} opens it. Exit from the tray.");
+    }
+
+    private void ApplyWindowBackground(string bgHex)
+    {
+        var brush = new SolidColorBrush(HostPreferences.ToWpfColor(bgHex));
+        brush.Freeze();
+        Background = brush;
+        FrameBorder.Background = brush;
+
+        var fg = new SolidColorBrush(_theme.Dark
+            ? Color.FromRgb(0xd6, 0xe5, 0xdc)
+            : Color.FromRgb(0x0b, 0x2a, 0x1f));
+        fg.Freeze();
+        Foreground = fg;
+    }
+
+    private void ApplyChrome()
+    {
+        if (new WindowInteropHelper(this).Handle == IntPtr.Zero) return;
+        WindowEffects.Apply(this, _theme.Dark, _theme.Bg);
+    }
+
+    private void OnAppThemeChanged()
+    {
+        if (_theme.Mode is null or "system" && App.IsDark != _theme.Dark)
         {
-            existing.Activate();
+            _theme = new HostThemeState(_theme.Mode, App.IsDark, HostPreferences.DefaultBg(App.IsDark));
+            ApplyWindowBackground(_theme.Bg);
+            _webHost.SetBackgroundColor(_theme.Bg);
+            if (_enableChromeEffects) ApplyChrome();
+        }
+    }
+
+    private void UpdateFramePadding()
+    {
+        FrameBorder.Padding = WindowState == WindowState.Maximized
+            ? new Thickness(0)
+            : new Thickness(FrameResizeStripPx);
+    }
+
+    private void ShowFailurePanel(WebHostFailure failure)
+    {
+        _currentFailure = failure;
+        if (failure == WebHostFailure.RuntimeMissing)
+        {
+            FallbackTitle.Text = "Microsoft Edge WebView2 is needed.";
+            FallbackBody.Text = "Install the WebView2 Runtime to show Ferry in this window, or open Ferry in your browser.";
+            FallbackPrimaryButton.Content = "Download WebView2";
+        }
+        else
+        {
+            FallbackTitle.Text = "Ferry's display stopped unexpectedly.";
+            FallbackBody.Text = "Reload the window to try again, or open Ferry in your browser.";
+            FallbackPrimaryButton.Content = "Reload";
+        }
+        FallbackPanel.Visibility = Visibility.Visible;
+    }
+
+    private async Task OnFallbackPrimaryClickAsync()
+    {
+        if (_currentFailure == WebHostFailure.RuntimeMissing)
+        {
+            OpenExternalUri(new Uri(WebView2DownloadUrl));
             return;
         }
-
-        var window = new ConnectWindow(nearTray: true);
-        _trayConnectWindow = window;
-        window.Closed += (_, _) => _trayConnectWindow = null;
-        window.Show();
-        window.Activate();
+        FallbackPanel.Visibility = Visibility.Collapsed;
+        await _webHost.ReloadAfterCrashAsync();
     }
 
-    // Ctrl+Alt+Shift+F: whatever is on the clipboard goes to the phone without
-    // the window ever appearing. Files and images take the upload path that
-    // Ctrl+V in the composer already uses.
+    private void FallbackPanel_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ButtonState == MouseButtonState.Pressed && e.OriginalSource == FallbackPanel)
+            DragMove();
+    }
+
+    // ---------- IHostActions ----------
+
+    public Task OpenFileAsync(int messageId)
+    {
+        var (found, path, _) = _resolveLocalFile(messageId);
+        if (!found) throw new HostActionException("File unavailable.");
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+            return Task.CompletedTask;
+        }
+        catch (Exception ex)
+        {
+            App.Log($"open file {messageId} failed: {ex.Message}");
+            throw new HostActionException("Could not open file.");
+        }
+    }
+
+    public Task ShowInFolderAsync(int messageId)
+    {
+        var (found, path, _) = _resolveLocalFile(messageId);
+        if (!found) throw new HostActionException("File unavailable.");
+
+        var pidl = ILCreateFromPathW(path);
+        if (pidl == IntPtr.Zero)
+            throw new HostActionException("Could not locate file.");
+
+        try
+        {
+            var hr = SHOpenFolderAndSelectItems(pidl, 0, IntPtr.Zero, 0);
+            if (hr != 0)
+            {
+                App.Log($"show in folder {messageId} failed: hr=0x{hr:X8}");
+                throw new HostActionException("Could not open folder.");
+            }
+            return Task.CompletedTask;
+        }
+        finally
+        {
+            ILFree(pidl);
+        }
+    }
+
+    public async Task<bool> SaveAsAsync(int messageId)
+    {
+        var (found, sourcePath, filename) = _resolveLocalFile(messageId);
+        if (!found) throw new HostActionException("File unavailable.");
+
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            FileName = string.IsNullOrWhiteSpace(filename) ? Path.GetFileName(sourcePath) : filename,
+            InitialDirectory = FerryPaths.EnsureDownloadDirectory(),
+        };
+        if (dialog.ShowDialog(this) != true)
+            return false;
+
+        var destPath = dialog.FileName;
+        if (string.Equals(Path.GetFullPath(sourcePath), Path.GetFullPath(destPath), StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        try
+        {
+            await Task.Run(() => CopyFileAsync(sourcePath, destPath, _cts.Token), _cts.Token);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw new HostActionException("Save cancelled.");
+        }
+        catch (Exception ex)
+        {
+            App.Log($"save as {messageId} failed: {ex.Message}");
+            throw new HostActionException("Could not save file.");
+        }
+    }
+
+    public Task CopyPathAsync(int messageId)
+    {
+        var (found, path, _) = _resolveLocalFile(messageId);
+        if (!found) throw new HostActionException("File unavailable.");
+        if (!TrySetClipboardText(path))
+            throw new HostActionException("Could not copy path.");
+        return Task.CompletedTask;
+    }
+
+    public Task CopyImageAsync(int messageId)
+    {
+        var (found, path, _) = _resolveLocalFile(messageId);
+        if (!found) throw new HostActionException("File unavailable.");
+
+        BitmapImage bitmap;
+        try
+        {
+            using var stream = new FileStream(
+                path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            bitmap = new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.StreamSource = stream;
+            bitmap.EndInit();
+            bitmap.Freeze();
+        }
+        catch (Exception ex)
+        {
+            App.Log($"copy image decode {messageId} failed: {ex.Message}");
+            throw new HostActionException("Could not read image.");
+        }
+
+        if (!TrySetClipboardImage(bitmap))
+            throw new HostActionException("Could not copy image.");
+        return Task.CompletedTask;
+    }
+
+    public Task CopyTextAsync(string text)
+    {
+        if (!TrySetClipboardText(text))
+            throw new HostActionException("Could not copy text.");
+        return Task.CompletedTask;
+    }
+
+    public Task OpenLinkAsync(Uri uri)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+            return Task.CompletedTask;
+        }
+        catch (Exception ex)
+        {
+            App.Log($"open link failed: {ex.Message}");
+            throw new HostActionException("Could not open link.");
+        }
+    }
+
+    public Task WindowActionAsync(string action)
+    {
+        switch (action)
+        {
+            case "min":
+                WindowState = WindowState.Minimized;
+                break;
+            case "max":
+                WindowState = WindowState == WindowState.Maximized
+                    ? WindowState.Normal
+                    : WindowState.Maximized;
+                break;
+            case "hide":
+                Close();
+                break;
+        }
+        return Task.CompletedTask;
+    }
+
+    public async Task ApplyThemeAsync(string mode, bool dark, string bg)
+    {
+        _theme = new HostThemeState(mode, dark, bg);
+        HostPreferences.Save(_hostPrefsPath, mode, dark, bg);
+        ApplyWindowBackground(bg);
+        _webHost.SetBackgroundColor(bg);
+        App.SetHostTheme(mode, dark, bg);
+        if (_enableChromeEffects) ApplyChrome();
+        await _webHost.RefreshInitScriptAsync();
+    }
+
+    public async Task RenameDeviceAsync(string name)
+    {
+        _device = new DeviceIdentity(_device.Id, name);
+        _device.Save(_devicePath);
+        _client.SenderName = name;
+        await _webHost.RefreshInitScriptAsync();
+        RestartWatchLoop();
+    }
+
+    public Task SetBusyAsync(bool on)
+    {
+        _webHost.SetBusy(on);
+        return Task.CompletedTask;
+    }
+
+    public async Task RestartServerAsync()
+    {
+        var ok = await _restartServerAsync();
+        if (!ok) throw new HostActionException("Could not start server.");
+        await _webHost.SwitchToServerAsync();
+        if (_bootStarted) StartWatchLoop();
+    }
+
+    public Task NotifyReadyAsync()
+    {
+        _webHost.NotifyReady();
+        return Task.CompletedTask;
+    }
+
+    // ---------- Clipboard send (native hotkey + tray) ----------
+
     private async Task SendClipboardAsync()
     {
         try
@@ -453,7 +597,7 @@ public partial class MainWindow : Window
                 return;
             }
         }
-        catch (System.Runtime.InteropServices.ExternalException)
+        catch (ExternalException)
         {
             _tray?.Notify("Send failed", "Ferry could not read the clipboard.");
             return;
@@ -474,7 +618,6 @@ public partial class MainWindow : Window
         try
         {
             await _client.SendMessageAsync(text, _device.Id, _device.Name, _cts.Token);
-            await RefreshAsync();
             _tray?.Notify("Sent to Ferry", Preview(text));
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
@@ -483,90 +626,68 @@ public partial class MainWindow : Window
         }
     }
 
-    // The clipboard is a shared, single-owner resource: another app holding it
-    // open makes this throw, and the answer is to wait a moment and ask again.
-    private static bool TrySetClipboardText(string text)
+    private async Task<TransferOutcome[]?> PasteNonTextAsync()
     {
-        for (var attempt = 0; attempt < 3; attempt++)
+        if (Clipboard.ContainsFileDropList())
+        {
+            var paths = Clipboard.GetFileDropList().Cast<string>().ToList();
+            return await _transfers.EnqueueAsync(paths.Select(path => new UploadTransfer(path)));
+        }
+        if (!Clipboard.ContainsImage()) return null;
+        if (Clipboard.GetImage() is not { } image) return [];
+
+        var path = _sessionFiles.NewPath($"Ferry paste {DateTime.Now:yyyy-MM-dd-HH-mm-ss}.png");
+        using (var stream = File.Create(path))
+        {
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(image));
+            encoder.Save(stream);
+        }
+        return await _transfers.EnqueueAsync([new UploadTransfer(path, DeleteAfter: true)]);
+    }
+
+    private Task RunTransferAsync(TransferItem item, CancellationToken ct) =>
+        _client.UploadFileAsync(item.Path, _device.Id, _device.Name, progress: null, ct);
+
+    private void OnTransferFinished(TransferItem item, TransferOutcome outcome)
+    {
+        if (item is UploadTransfer { DeleteAfter: true } upload && outcome != TransferOutcome.Failed)
+            SessionFiles.Remove(upload.Path);
+    }
+
+    // ---------- Background presence watch + inbound notifications ----------
+
+    private async Task WatchLoopAsync(CancellationToken ct)
+    {
+        var attempts = 0;
+        while (!ct.IsCancellationRequested)
         {
             try
             {
-                Clipboard.SetText(text);
-                return true;
+                await _client.WatchAsync(
+                    onChanged: () => Task.CompletedTask,
+                    ct: ct,
+                    onMessage: msg => Dispatcher.InvokeAsync(() => NotifyInboundMessage(msg)).Task);
+                attempts = 0;
             }
-            catch (System.Runtime.InteropServices.ExternalException)
+            catch (Exception) when (!ct.IsCancellationRequested)
             {
-                Thread.Sleep(60);
+                attempts++;
+                var ceilingMs = Math.Min(30_000, 1_000 * (int)Math.Pow(2, Math.Min(attempts, 5)));
+                var delayMs = Random.Shared.Next(ceilingMs);
+                await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct)
+                    .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }
         }
-        App.Log("clipboard unwritable");
-        return false;
     }
-
-    private static string? TryGetClipboardText()
-    {
-        for (var attempt = 0; attempt < 3; attempt++)
-        {
-            try { return Clipboard.ContainsText() ? Clipboard.GetText() : null; }
-            // COMException derives from this one, and WPF throws both.
-            catch (System.Runtime.InteropServices.ExternalException)
-            {
-                Thread.Sleep(60);
-            }
-        }
-        App.Log("clipboard unreadable");
-        return null;
-    }
-
-    private static string Preview(string text)
-    {
-        var line = text.ReplaceLineEndings(" ").Trim();
-        return line.Length <= 70 ? line : line[..69] + "…";
-    }
-
-    private void ExitApp()
-    {
-        _exiting = true;
-        _trayConnectWindow?.Close();
-        Close();
-    }
-
-    private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
-    {
-        // Closing puts Ferry in the tray instead of ending it, so the hotkey
-        // still answers. Without a tray icon there would be no way back and no
-        // way out, so then let the close through and end the app properly.
-        if (_exiting || _tray is not { Ok: true }) return;
-        e.Cancel = true;
-        Hide();
-        if (_saidWhereItWent) return;
-        _saidWhereItWent = true;
-        _tray.Notify("Ferry is still running",
-            $"{HotkeyManager.Describe(SummonMods, HotkeyKey)} opens it. Exit from the tray.");
-    }
-
-    // Restore / maximize glyphs, Segoe Fluent Icons.
-    private void UpdateMaxGlyph() =>
-        MaxButton.Content = WindowState == WindowState.Maximized ? "\uE923" : "\uE922";
-
-    private void SetUpNotifications() => ToastRegistration.Ensure();
-
-    // A phone sending twenty photos uploads them one at a time, so twenty
-    // separate messages arrive over half a minute. Collect them and toast once
-    // the arrivals stop, rather than once per file.
-    private static readonly TimeSpan NotifyQuietPeriod = TimeSpan.FromSeconds(3);
-    private static readonly TimeSpan NotifyMaxHold = TimeSpan.FromSeconds(15);
 
     private void NotifyInboundMessage(FerryMessage m)
     {
-        // Fire only when the message is not ours and the window is not active
-        if (m.SenderId == _device?.Id || IsActive) return;
+        if (m.SenderId == _device.Id || IsActive) return;
 
         if (_notifyBatch.Count == 0) _notifyBatchStarted = DateTime.UtcNow;
         _notifyBatch.Add(m);
 
-        // A steady stream would otherwise defer the toast forever, so cap the
-        // hold and let a long burst report itself in instalments.
         if (DateTime.UtcNow - _notifyBatchStarted >= NotifyMaxHold)
         {
             FlushNotifyBatch();
@@ -590,7 +711,6 @@ public partial class MainWindow : Window
         var batch = _notifyBatch.ToList();
         _notifyBatch.Clear();
 
-        // He may have opened Ferry while the batch was still filling.
         if (IsActive) return;
 
         var senders = batch.Select(x => x.DisplayName).Distinct().ToList();
@@ -627,8 +747,6 @@ public partial class MainWindow : Window
 
     private void ShowInboundToast(string title, string content, bool copyable)
     {
-        // Windows drops a toast from an unregistered app id without raising
-        // anything, so the choice has to be made before Show(), not in a catch.
         if (!ToastRegistration.Ready)
         {
             _tray?.Notify(title, Preview(content));
@@ -655,29 +773,19 @@ public partial class MainWindow : Window
 </toast>";
             var doc = new Windows.Data.Xml.Dom.XmlDocument();
             doc.LoadXml(xml);
-            // Same tag and group, so a later arrival replaces the toast in
-            // Action Center instead of stacking another card on top of it.
             var toast = new Windows.UI.Notifications.ToastNotification(doc)
             {
                 Tag = "inbound",
                 Group = "ferry",
             };
-            toast.Activated += (t, args) =>
+            toast.Activated += (_, args) =>
             {
                 Dispatcher.Invoke(() =>
                 {
-                    if (args is Windows.UI.Notifications.ToastActivatedEventArgs activatedArgs)
+                    if (args is Windows.UI.Notifications.ToastActivatedEventArgs activatedArgs
+                        && (activatedArgs.Arguments ?? "").Contains("action=copy"))
                     {
-                        var argStr = activatedArgs.Arguments ?? "";
-                        if (argStr.Contains("action=copy"))
-                        {
-                            TrySetClipboardText(content);
-                            FlashStatus("Copied.");
-                        }
-                        else
-                        {
-                            Summon();
-                        }
+                        TrySetClipboardText(content);
                     }
                     else
                     {
@@ -697,797 +805,165 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task BootAsync()
-    {
-        SetUpNotifications();
-        if (!string.IsNullOrEmpty(App.StartupWarning))
-        {
-            FlashStatus(App.StartupWarning);
-        }
-        await RefreshAsync();
-        await RefreshPinsAsync();
-        _ = WatchLoopAsync();
-    }
+    // ---------- Helpers & Win32 interop ----------
 
-    private void ShowFilter()
-    {
-        TitleAndStatusPanel.Visibility = Visibility.Collapsed;
-        FilterBox.Visibility = Visibility.Visible;
-        FilterBox.Focus();
-        FilterBox.SelectAll();
-    }
-
-    private void HideFilter()
-    {
-        FilterBox.Text = string.Empty;
-        FilterBox.Visibility = Visibility.Collapsed;
-        TitleAndStatusPanel.Visibility = Visibility.Visible;
-        _filterTerm = string.Empty;
-        ApplyThread(FilterMessages(_allMessages));
-        Composer.Focus();
-    }
-
-    private IReadOnlyList<FerryMessage> FilterMessages(IReadOnlyList<FerryMessage> messages)
-    {
-        if (string.IsNullOrWhiteSpace(_filterTerm)) return messages;
-        var term = _filterTerm.Trim();
-        return messages.Where(m =>
-            (m.Text != null && m.Text.Contains(term, StringComparison.OrdinalIgnoreCase)) ||
-            (m.Filename != null && m.Filename.Contains(term, StringComparison.OrdinalIgnoreCase))
-        ).ToList();
-    }
-
-    private async Task RefreshAsync()
+    private static void OpenExternalUri(Uri uri)
     {
         try
         {
-            var messages = await _client.GetMessagesAsync(_cts.Token);
-            App.Log($"fetched {messages.Count} messages");
-            var newestId = messages.Count > 0 ? messages[^1].Id : 0;
-            ResetLastReadIfThreadRewound(newestId);
-            _allMessages = messages;
-            var isFiltering = !string.IsNullOrWhiteSpace(_filterTerm);
-            var stick = !isFiltering && AtBottom();
-            ApplyThread(FilterMessages(_allMessages));
-            var msgCount = _thread.OfType<FerryMessage>().Count();
-            if (DateTime.UtcNow >= _statusHoldUntil) StatusText.Text = "Ready";
-            if (stick && ThreadList.Items.Count > 0)
-            {
-                ThreadList.ScrollIntoView(ThreadList.Items[^1]);
-                if (messages.Count > 0)
-                {
-                    SaveLastReadId(messages[^1].Id);
-                }
-            }
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
-        {
-            _statusHoldUntil = default;
-            StatusText.Text = "Ferry is unavailable.";
-        }
-    }
-
-    private async Task RefreshPinsAsync()
-    {
-        try
-        {
-            var pins = await _client.GetPinsAsync(_cts.Token);
-            _pinnedMessages.Clear();
-            foreach (var pin in pins)
-            {
-                _pinnedMessages.Add(pin);
-            }
-            PinnedStrip.Visibility = pins.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            PinnedToggleText.Text = $"Pinned · {pins.Count}";
-        }
-        catch (Exception)
-        {
-            // Ignore pin load failures on network glitch
-        }
-    }
-
-    private void OpenSettings()
-    {
-        if (_settingsWindow is { IsVisible: true })
-        {
-            _settingsWindow.Activate();
-            return;
-        }
-
-        _settingsWindow = new SettingsWindow(
-            _client,
-            _device,
-            () => _thread.OfType<FerryMessage>().ToList(),
-            newName =>
-            {
-                _client.SenderName = newName;
-                _ = RefreshAsync();
-            },
-            () =>
-            {
-                // Pairing token rotated
-                FlashStatus("Token rotated. Scan QR.");
-            })
-        {
-            Owner = this
-        };
-        _settingsWindow.Closed += (_, _) => _settingsWindow = null;
-        _settingsWindow.ShowDialog();
-    }
-
-    private void OpenMedia()
-    {
-        if (_mediaWindow is { IsVisible: true })
-        {
-            _mediaWindow.Activate();
-            return;
-        }
-
-        // Modeless, so he can keep the grid beside the thread. It reads
-        // _allMessages through the closure rather than a snapshot, so reopening
-        // is never needed to see something that just arrived.
-        _mediaWindow = new MediaWindow(() => _allMessages, this, SaveAsAsync);
-        _mediaWindow.Closed += (_, _) => _mediaWindow = null;
-        _mediaWindow.Show();
-    }
-
-    private void TogglePinned()
-    {
-        _pinsExpanded = !_pinsExpanded;
-        PinnedItemsList.Visibility = _pinsExpanded ? Visibility.Visible : Visibility.Collapsed;
-    }
-
-    private void PinnedItem_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
-    {
-        if (sender is FrameworkElement { DataContext: FerryMessage m })
-        {
-            var target = _thread.OfType<FerryMessage>().FirstOrDefault(x => x.Id == m.Id);
-            if (target is not null)
-            {
-                ThreadList.SelectedItem = target;
-                ThreadList.ScrollIntoView(target);
-            }
-        }
-    }
-
-    private async void UnpinItem_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is FrameworkElement { DataContext: FerryMessage m })
-        {
-            try
-            {
-                var updatedPins = await _client.SetPinnedAsync(m.Id, false, _cts.Token);
-                _pinnedMessages.Clear();
-                foreach (var pin in updatedPins)
-                {
-                    _pinnedMessages.Add(pin);
-                }
-                PinnedStrip.Visibility = updatedPins.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-                PinnedToggleText.Text = $"Pinned · {updatedPins.Count}";
-                await RefreshAsync();
-            }
-            catch (Exception)
-            {
-                FlashStatus("Couldn't unpin.");
-            }
-        }
-    }
-
-    private async Task TogglePinSelectedAsync()
-    {
-        var selected = ThreadList.SelectedItems.OfType<FerryMessage>().ToList();
-        if (selected.Count == 0) return;
-        var first = selected[0];
-        var newPinned = !first.PinnedAt.HasValue;
-        try
-        {
-            var updatedPins = await _client.SetPinnedAsync(first.Id, newPinned, _cts.Token);
-            _pinnedMessages.Clear();
-            foreach (var pin in updatedPins)
-            {
-                _pinnedMessages.Add(pin);
-            }
-            PinnedStrip.Visibility = updatedPins.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            PinnedToggleText.Text = $"Pinned · {updatedPins.Count}";
-            await RefreshAsync();
-            FlashStatus(newPinned ? "Pinned." : "Unpinned.");
-        }
-        catch (Exception)
-        {
-            FlashStatus("Couldn't update pin.");
-        }
-    }
-
-    private void ThreadList_PreviewMouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
-    {
-        _dragStartPoint = e.GetPosition(this);
-        _press++;
-        var item = ItemUnder(e.OriginalSource as DependencyObject);
-        _dragCandidate = item?.DataContext as FerryMessage;
-    }
-
-    private void ThreadList_MouseMove(object sender, System.Windows.Input.MouseEventArgs e)
-    {
-        if (e.LeftButton != System.Windows.Input.MouseButtonState.Pressed || _dragCandidate is null)
-            return;
-
-        var currentPoint = e.GetPosition(this);
-        var diff = _dragStartPoint - currentPoint;
-        if (Math.Abs(diff.X) > SystemParameters.MinimumHorizontalDragDistance ||
-            Math.Abs(diff.Y) > SystemParameters.MinimumVerticalDragDistance)
-        {
-            var candidate = _dragCandidate;
-            _dragCandidate = null;
-            _ = StartDragOutAsync(candidate);
-        }
-    }
-
-    private async Task StartDragOutAsync(FerryMessage m)
-    {
-        if (m.Deleted) return;
-
-        // The copy can outlast the gesture. A newer press must not revive it.
-        var press = _press;
-        var button = SystemParameters.SwapButtons ? VK_RBUTTON : VK_LBUTTON;
-        bool StillDragging() => press == _press && GetAsyncKeyState(button) < 0;
-
-        // Otherwise the list selects every row the pointer crosses meanwhile.
-        ThreadList.ReleaseMouseCapture();
-
-        string? exportPath = null;
-        var dropped = false;
-        try
-        {
-            if (m.IsText)
-            {
-                exportPath = _sessionFiles.NewPath(
-                    $"Ferry message {DateTimeOffset.FromUnixTimeMilliseconds(m.CreatedAt).ToLocalTime():yyyy-MM-dd-HH-mm}.txt");
-                await File.WriteAllTextAsync(exportPath, m.Text ?? "", Encoding.UTF8);
-            }
-            else
-            {
-                if (Application.Current is not App app || !app.TryGetLocalFilePath(m.Id, out var stored))
-                {
-                    FlashStatus("File unavailable.");
-                    return;
-                }
-                // A copy, not a hard link: the drop target may edit what it gets.
-                var copyPath = exportPath = _sessionFiles.NewPath(m.Filename);
-                if (!await Task.Run(() => SessionFiles.CopyAsync(stored, copyPath, StillDragging))) return;
-            }
-
-            if (!StillDragging()) return;
-            var data = new DataObject(DataFormats.FileDrop, new[] { exportPath });
-            dropped = DragDrop.DoDragDrop(ThreadList, data, DragDropEffects.Copy) != DragDropEffects.None;
+            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
         }
         catch (Exception ex)
         {
-            App.Log($"Drag out failed: {ex.Message}");
-        }
-        finally
-        {
-            // A target can still be reading a dropped file, so that one stays
-            // until a later start cleans up this session.
-            if (!dropped && exportPath is not null) SessionFiles.Remove(exportPath);
+            App.Log($"open external uri failed: {ex.Message}");
         }
     }
 
-    private const int VK_LBUTTON = 0x01;
-    private const int VK_RBUTTON = 0x02;
-
-    // The live state. WPF's own is only as fresh as the last input message.
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    private static extern short GetAsyncKeyState(int key);
-
-    private DateTime _statusHoldUntil;
-
-    // Hold a one-off message on screen for a few seconds. Deleting broadcasts a
-    // cleanup, which bounces straight back as a refresh, so without this the
-    // outcome would be replaced by the message count before it could be read.
-    private void FlashStatus(string text)
+    private static async Task CopyFileAsync(string source, string destination, CancellationToken ct)
     {
-        StatusText.Text = text;
-        _statusHoldUntil = DateTime.UtcNow.AddSeconds(6);
+        await using var input = new FileStream(
+            source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        await using var output = new FileStream(
+            destination, FileMode.Create, FileAccess.Write, FileShare.None,
+            bufferSize: 81920, FileOptions.Asynchronous);
+        await input.CopyToAsync(output, ct).ConfigureAwait(false);
     }
 
-    private static string GetDateKey(DateTimeOffset dto) => dto.ToLocalTime().ToString("yyyy-MM-dd");
-
-    private static string GetDayLabel(DateTimeOffset dto)
+    private static bool TrySetClipboardText(string text)
     {
-        var local = dto.ToLocalTime().Date;
-        var today = DateTime.Today;
-        if (local == today) return "Today";
-        if (local == today.AddDays(-1)) return "Yesterday";
-        return dto.ToLocalTime().ToString("ddd, MMM d");
-    }
-
-    // Synthesize day separators and "New since you were last here" unread divider,
-    // and reconcile against _thread in-place so existing ListBoxItem containers and
-    // decoded thumbnails are preserved.
-    private void ApplyThread(IReadOnlyList<FerryMessage> incoming)
-    {
-        var displayItems = new List<object>();
-        string? currentDayKey = null;
-        var unreadDividerPlaced = false;
-        var isFiltering = !string.IsNullOrWhiteSpace(_filterTerm);
-
-        for (var idx = 0; idx < incoming.Count; idx++)
-        {
-            var m = incoming[idx] with { Mine = incoming[idx].SenderId == _device.Id };
-            var dto = DateTimeOffset.FromUnixTimeMilliseconds(m.CreatedAt);
-            var dayKey = GetDateKey(dto);
-
-            if (dayKey != currentDayKey)
-            {
-                displayItems.Add(new ThreadSeparator(GetDayLabel(dto)));
-                currentDayKey = dayKey;
-            }
-
-            if (!isFiltering && !unreadDividerPlaced && _lastReadId > 0 && m.Id > _lastReadId)
-            {
-                displayItems.Add(new ThreadSeparator("New since you were last here", IsUnreadDivider: true));
-                unreadDividerPlaced = true;
-            }
-
-            displayItems.Add(m);
-        }
-
-        ReconcileThread(displayItems);
-    }
-
-    private void ReconcileThread(List<object> desired)
-    {
-        var i = 0;
-        while (i < desired.Count)
-        {
-            var next = desired[i];
-            if (i >= _thread.Count)
-            {
-                _thread.Add(next);
-                i++;
-            }
-            else if (AreItemsEquivalent(_thread[i], next))
-            {
-                if (!Equals(_thread[i], next))
-                {
-                    _thread[i] = next;
-                }
-                i++;
-            }
-            else
-            {
-                // Find if 'next' exists further down in _thread
-                var foundIndex = -1;
-                for (var j = i + 1; j < Math.Min(i + 10, _thread.Count); j++)
-                {
-                    if (AreItemsEquivalent(_thread[j], next))
-                    {
-                        foundIndex = j;
-                        break;
-                    }
-                }
-
-                if (foundIndex != -1)
-                {
-                    // Items between i and foundIndex were removed upstream
-                    while (i < foundIndex)
-                    {
-                        if (_thread[i] is FerryMessage removedMsg && !_allMessages.Any(m => m.Id == removedMsg.Id))
-                        {
-                            ThumbnailCache.Forget(removedMsg.Id);
-                        }
-                        _thread.RemoveAt(i);
-                        foundIndex--;
-                    }
-                    if (!Equals(_thread[i], next))
-                    {
-                        _thread[i] = next;
-                    }
-                    i++;
-                }
-                else
-                {
-                    // 'next' is newly inserted at position i
-                    _thread.Insert(i, next);
-                    i++;
-                }
-            }
-        }
-
-        while (_thread.Count > desired.Count)
-        {
-            if (_thread[^1] is FerryMessage removedMsg && !_allMessages.Any(m => m.Id == removedMsg.Id))
-            {
-                ThumbnailCache.Forget(removedMsg.Id);
-            }
-            _thread.RemoveAt(_thread.Count - 1);
-        }
-    }
-
-    private static bool AreItemsEquivalent(object a, object b)
-    {
-        if (a is FerryMessage ma && b is FerryMessage mb) return ma.Id == mb.Id;
-        if (a is ThreadSeparator sa && b is ThreadSeparator sb)
-            return sa.Text == sb.Text && sa.IsUnreadDivider == sb.IsUnreadDivider;
-        return false;
-    }
-
-    private ScrollViewer? _threadScroller;
-
-    // Only auto-scroll when the user is already parked at the bottom, so a
-    // refresh cannot yank them away from something they scrolled up to read.
-    private bool AtBottom()
-    {
-        _threadScroller ??= FindScrollViewer(ThreadList);
-        if (_threadScroller is not { } sv) return true;
-        return sv.ScrollableHeight <= 0 || sv.VerticalOffset >= sv.ScrollableHeight - 24;
-    }
-
-    private static ScrollViewer? FindScrollViewer(DependencyObject root)
-    {
-        if (root is ScrollViewer found) return found;
-        var count = System.Windows.Media.VisualTreeHelper.GetChildrenCount(root);
-        for (var i = 0; i < count; i++)
-        {
-            var hit = FindScrollViewer(System.Windows.Media.VisualTreeHelper.GetChild(root, i));
-            if (hit is not null) return hit;
-        }
-        return null;
-    }
-
-    private async Task SendAsync()
-    {
-        var text = Composer.Text.Trim();
-        if (text.Length == 0) return;
-        SendButton.IsEnabled = false;
-        try
-        {
-            await _client.SendMessageAsync(text, _device.Id, _device.Name, _cts.Token);
-            Composer.Clear();
-            ClearDraft();
-            await RefreshAsync();
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
-        {
-            StatusText.Text = "Couldn't send.";
-            SendButton.IsEnabled = true;
-        }
-    }
-
-    private void SetTransferProgress(double value)
-    {
-        UploadBar.Value = value;
-        UploadPercentText.Text = $"{Math.Round(value):0}%";
-    }
-
-    private void FileAction_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is Button { Tag: string action, DataContext: FerryMessage m } && !m.Deleted)
-            _ = HandleFileActionAsync(action, m);
-    }
-
-    private async Task HandleFileActionAsync(string action, FerryMessage m)
-    {
-        try
-        {
-            switch (action)
-            {
-                case "open":
-                    await _client.OpenOnLaptopAsync(m.Id, _cts.Token);
-                    break;
-                case "reveal":
-                    await _client.RevealOnLaptopAsync(m.Id, _cts.Token);
-                    break;
-                case "save":
-                    await SaveAsAsync(m);
-                    break;
-                case "copy-path":
-                    CopyLocalPath(m);
-                    break;
-            }
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
-        {
-            StatusText.Text = "File action failed.";
-        }
-    }
-
-    private async Task SaveAsAsync(FerryMessage m)
-    {
-        var dialog = new Microsoft.Win32.SaveFileDialog
-        {
-            FileName = m.Filename ?? "file",
-            InitialDirectory = FerryPaths.EnsureDownloadDirectory(),
-        };
-        if (dialog.ShowDialog() != true) return;
-        await _transfers.EnqueueAsync([new SaveTransfer(m.Id, dialog.FileName)]);
-    }
-
-    private void CopyLocalPath(FerryMessage message)
-    {
-        if (Application.Current is App app && app.TryGetLocalFilePath(message.Id, out var path))
-        {
-            if (TrySetClipboardText(path)) FlashStatus("Path copied.");
-            return;
-        }
-
-        FlashStatus("File unavailable.");
-    }
-
-    private async Task PickAndUploadAsync()
-    {
-        var dialog = new Microsoft.Win32.OpenFileDialog { Multiselect = true };
-        if (dialog.ShowDialog() != true) return;
-        await UploadAsync(dialog.FileNames);
-    }
-
-    // A missing file or a folder is queued too, so it fails visibly instead of being skipped.
-    private Task<TransferOutcome[]> UploadAsync(IEnumerable<string> paths) =>
-        _transfers.EnqueueAsync(paths.Select(path => new UploadTransfer(path)));
-
-    private Task RunTransferAsync(TransferItem item, CancellationToken ct)
-    {
-        SetTransferProgress(0);
-        // Reports are posted, so one can land after the next transfer starts.
-        var progress = new Progress<double>(value =>
-        {
-            if (ReferenceEquals(_transfers.Current, item)) SetTransferProgress(value);
-        });
-        return item is SaveTransfer save
-            ? _client.DownloadToAsync(save.MessageId, save.Path, progress, ct)
-            : _client.UploadFileAsync(item.Path, _device.Id, _device.Name, progress, ct);
-    }
-
-    private void OnTransferFinished(TransferItem item, TransferOutcome outcome)
-    {
-        if (item is not UploadTransfer upload) return;
-        if (upload.DeleteAfter && outcome != TransferOutcome.Failed) SessionFiles.Remove(upload.Path);
-        if (outcome == TransferOutcome.Completed) _ = RefreshAsync();
-    }
-
-    private void UpdateTransferRow()
-    {
-        var current = _transfers.Current;
-        var failed = _transfers.Failed;
-        var idleWithFailures = current is null && failed.Count > 0;
-
-        UploadRow.Visibility = current is not null || idleWithFailures ? Visibility.Visible : Visibility.Collapsed;
-        CancelTransferButton.Visibility = UploadRow.Visibility;
-        RetryButton.Visibility = idleWithFailures ? Visibility.Visible : Visibility.Collapsed;
-
-        var queue = current is null ? null : TransferText.Queue(current, _transfers.Position, _transfers.Total);
-        UploadQueueText.Text = queue ?? "";
-        UploadQueueText.Visibility = queue is null ? Visibility.Collapsed : Visibility.Visible;
-
-        if (current is not null) UploadLabel.Text = TransferText.Active(current);
-        else if (idleWithFailures) UploadLabel.Text = TransferText.Failed(failed);
-    }
-
-    private void Window_DragOver(object sender, DragEventArgs e)
-    {
-        e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop)
-            ? DragDropEffects.Copy
-            : DragDropEffects.None;
-        e.Handled = true;
-    }
-
-    private void Window_Drop(object sender, DragEventArgs e)
-    {
-        if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
-        // Read the payload synchronously: the DataObject is only valid for the
-        // duration of the event, and an async void handler let it die mid-await.
-        if (e.Data.GetData(DataFormats.FileDrop) is not string[] paths) return;
-        e.Handled = true;
-        _ = UploadAsync(paths);
-    }
-
-    private void Thumb_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
-    {
-        if (sender is FrameworkElement { DataContext: FerryMessage m } && m.ShowThumb && !m.Deleted)
-        {
-            var imageMessages = ThreadList.Items.OfType<FerryMessage>()
-                .Where(x => x.ShowThumb && !x.Deleted)
-                .ToList();
-            int idx = imageMessages.FindIndex(x => x.Id == m.Id);
-            if (idx < 0) idx = 0;
-            new ImageWindow(imageMessages, idx, this, SaveAsAsync).Show();
-        }
-    }
-
-    private IEnumerable<string> SelectedTexts() =>
-        ThreadList.SelectedItems.OfType<FerryMessage>()
-            .Where(m => m.IsText && !string.IsNullOrEmpty(m.Text))
-            .Select(m => m.Text!);
-
-    private void CopySelectedText()
-    {
-        var joined = string.Join(Environment.NewLine + Environment.NewLine, SelectedTexts());
-        if (joined.Length > 0) TrySetClipboardText(joined);
-    }
-
-    private void RowCopy_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is FrameworkElement { DataContext: FerryMessage m })
-        {
-            var textToCopy = m.IsText ? m.Text : m.Filename;
-            if (!string.IsNullOrEmpty(textToCopy))
-            {
-                if (TrySetClipboardText(textToCopy))
-                {
-                    FlashStatus("Copied.");
-                }
-            }
-        }
-    }
-
-    // Right-clicking a row that is not part of the selection should act on that
-    // row, not on whatever happened to be selected before — the same rule every
-    // file manager follows. Right-clicking inside an existing selection leaves
-    // it alone, so a multi-row delete survives the trip to the menu.
-    private void ThreadList_PreviewRightDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
-    {
-        var item = ItemUnder(e.OriginalSource as DependencyObject);
-        if (item is null) return;
-        if (!item.IsSelected)
-        {
-            ThreadList.SelectedItems.Clear();
-            item.IsSelected = true;
-        }
-        item.Focus();
-    }
-
-    private static ListBoxItem? ItemUnder(DependencyObject? node)
-    {
-        // Linkification puts Run and Hyperlink inlines inside the bubbles, and
-        // those are ContentElements rather than Visuals: VisualTreeHelper.GetParent
-        // throws on one. A press that lands on the text itself has to step up
-        // through the logical tree until it reaches a visual again.
-        while (node is not null and not ListBoxItem)
-        {
-            node = node switch
-            {
-                System.Windows.Media.Visual or System.Windows.Media.Media3D.Visual3D =>
-                    System.Windows.Media.VisualTreeHelper.GetParent(node),
-                FrameworkContentElement framework => framework.Parent,
-                ContentElement content => ContentOperations.GetParent(content),
-                _ => null,
-            };
-        }
-        return node as ListBoxItem;
-    }
-
-    private void UpdateSelectionBar()
-    {
-        var count = ThreadList.SelectedItems.Count;
-        SelectionBar.Visibility = count == 0 ? Visibility.Collapsed : Visibility.Visible;
-        if (count == 0) return;
-        var files = SelectedFileCount();
-        SelectionText.Text = (count, files) switch
-        {
-            (1, 0) => "1 selected",
-            (1, _) => "1 selected · 1 file",
-            (_, 0) => $"{count} selected",
-            (_, 1) => $"{count} selected · 1 file",
-            _ => $"{count} selected · {files} files",
-        };
-        SelectionCopyButton.IsEnabled = SelectedTexts().Any();
-    }
-
-    // Rows whose blob is already gone (cleanup tombstones) are not counted:
-    // there is no file left to ask about.
-    private int SelectedFileCount() =>
-        ThreadList.SelectedItems.OfType<FerryMessage>().Count(m => !m.IsText && !m.Deleted);
-
-    private bool _deleting;
-
-    private async Task DeleteSelectedAsync()
-    {
-        // Re-entrancy is real here: Del on the keyboard, the context menu and
-        // the selection bar all land on this, and the dialog is modal but the
-        // request that follows it is not.
-        if (_deleting) return;
-        var selected = ThreadList.SelectedItems.OfType<FerryMessage>().ToList();
-        if (selected.Count == 0) return;
-
-        var dialog = new DeleteWindow(selected.Count, SelectedFileCount()) { Owner = this };
-        if (dialog.ShowDialog() != true) return;
-
-        _deleting = true;
-        SelectionDeleteButton.IsEnabled = false;
-        var ids = selected.Select(m => m.Id).ToList();
-        try
-        {
-            var result = await _client.DeleteMessagesAsync(ids, dialog.DeleteFiles, _cts.Token);
-            foreach (var id in ids) ThumbnailCache.Forget(id);
-            ThreadList.SelectedItems.Clear();
-            await RefreshAsync();
-            FlashStatus(DeleteSummary(result));
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
-        {
-            FlashStatus("Couldn't delete.");
-        }
-        finally
-        {
-            _deleting = false;
-            SelectionDeleteButton.IsEnabled = true;
-        }
-    }
-
-    private static string DeleteSummary(DeleteResult r)
-    {
-        var head = r.Deleted == 1 ? "Deleted 1 message" : $"Deleted {r.Deleted} messages";
-        if (r.FilesDeleted > 0)
-            head += r.FilesDeleted == 1 ? " · 1 file" : $" · {r.FilesDeleted} files";
-        if (r.FilesKept > 0)
-            head += r.FilesKept == 1
-                ? " · 1 file kept"
-                : $" · {r.FilesKept} files kept";
-        return head + ".";
-    }
-
-    // The outcome of each upload when the clipboard held files or an image, or
-    // null when it did not; plain text falls through to the TextBox default paste.
-    private async Task<TransferOutcome[]?> PasteNonTextAsync()
-    {
-        if (Clipboard.ContainsFileDropList())
-            return await UploadAsync(Clipboard.GetFileDropList().Cast<string>().ToList());
-        if (!Clipboard.ContainsImage()) return null;
-        if (Clipboard.GetImage() is not { } image) return [];
-
-        var path = _sessionFiles.NewPath($"Ferry paste {DateTime.Now:yyyy-MM-dd-HH-mm-ss}.png");
-        using (var stream = File.Create(path))
-        {
-            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
-            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(image));
-            encoder.Save(stream);
-        }
-        return await _transfers.EnqueueAsync([new UploadTransfer(path, DeleteAfter: true)]);
-    }
-
-    private void RenderPresence(IReadOnlyList<PresenceDevice> devices)
-    {
-        var others = devices.Where(d => d.Id != _device.Id).Select(d => d.Name).ToList();
-        PresenceText.Text = others.Count switch
-        {
-            0 => "",
-            1 => $"● {others[0]} attached",
-            _ => $"● {others.Count} devices attached",
-        };
-    }
-
-    private async Task WatchLoopAsync()
-    {
-        var attempts = 0;
-        while (!_cts.IsCancellationRequested)
+        for (var attempt = 0; attempt < 3; attempt++)
         {
             try
             {
-                await _client.WatchAsync(
-                    async () =>
-                    {
-                        await Dispatcher.InvokeAsync(RefreshAsync);
-                        await Dispatcher.InvokeAsync(RefreshPinsAsync);
-                    },
-                    _cts.Token,
-                    async () =>
-                    {
-                        await Dispatcher.InvokeAsync(RefreshAsync);
-                        await Dispatcher.InvokeAsync(RefreshPinsAsync);
-                    },
-                    list => Dispatcher.InvokeAsync(() => RenderPresence(list)).Task,
-                    stats => Dispatcher.InvokeAsync(() => _settingsWindow?.UpdateStorageUI(stats)).Task,
-                    msg => Dispatcher.InvokeAsync(() => NotifyInboundMessage(msg)).Task);
-                attempts = 0;
+                Clipboard.SetText(text);
+                return true;
             }
-            catch (Exception) when (!_cts.IsCancellationRequested)
+            catch (ExternalException)
             {
-                attempts++;
-                var ceilingMs = Math.Min(30_000, 1_000 * (int)Math.Pow(2, Math.Min(attempts, 5)));
-                var delayMs = Random.Shared.Next(ceilingMs);
-                await Task.Delay(TimeSpan.FromMilliseconds(delayMs), _cts.Token)
-                          .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                Thread.Sleep(60);
             }
         }
+        App.Log("clipboard unwritable");
+        return false;
+    }
+
+    private static bool TrySetClipboardImage(BitmapSource image)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                Clipboard.SetImage(image);
+                return true;
+            }
+            catch (ExternalException)
+            {
+                Thread.Sleep(60);
+            }
+        }
+        App.Log("clipboard image unwritable");
+        return false;
+    }
+
+    private static string? TryGetClipboardText()
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try { return Clipboard.ContainsText() ? Clipboard.GetText() : null; }
+            catch (ExternalException)
+            {
+                Thread.Sleep(60);
+            }
+        }
+        App.Log("clipboard unreadable");
+        return null;
+    }
+
+    private static string Preview(string text)
+    {
+        var line = text.ReplaceLineEndings(" ").Trim();
+        return line.Length <= 70 ? line : line[..69] + "…";
+    }
+
+    // Clamp maximised bounds to the monitor's work area so the custom frame
+    // never covers the taskbar or clips off the monitor edge.
+    private IntPtr WindowProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        const int wmGetMinMaxInfo = 0x0024;
+        if (msg != wmGetMinMaxInfo) return IntPtr.Zero;
+
+        var monitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
+        if (monitor == IntPtr.Zero) return IntPtr.Zero;
+
+        var info = new MonitorInfo { cbSize = Marshal.SizeOf<MonitorInfo>() };
+        if (!GetMonitorInfo(monitor, ref info)) return IntPtr.Zero;
+
+        var mmi = Marshal.PtrToStructure<MinMaxInfo>(lParam);
+        mmi.ptMaxPosition.X = Math.Abs(info.rcWork.Left - info.rcMonitor.Left);
+        mmi.ptMaxPosition.Y = Math.Abs(info.rcWork.Top - info.rcMonitor.Top);
+        mmi.ptMaxSize.X = info.rcWork.Right - info.rcWork.Left;
+        mmi.ptMaxSize.Y = info.rcWork.Bottom - info.rcWork.Top;
+
+        var dpi = VisualTreeHelper.GetDpi(this);
+        if (MinWidth > 0) mmi.ptMinTrackSize.X = (int)Math.Ceiling(MinWidth * dpi.DpiScaleX);
+        if (MinHeight > 0) mmi.ptMinTrackSize.Y = (int)Math.Ceiling(MinHeight * dpi.DpiScaleY);
+
+        Marshal.StructureToPtr(mmi, lParam, fDeleteOld: true);
+        handled = true;
+        return IntPtr.Zero;
+    }
+
+    private const uint MonitorDefaultToNearest = 0x00000002;
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfo lpmi);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr ILCreateFromPathW(string pszPath);
+
+    [DllImport("shell32.dll")]
+    private static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder, uint cidl, IntPtr apidl, uint dwFlags);
+
+    [DllImport("shell32.dll")]
+    private static extern void ILFree(IntPtr pidl);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MinMaxInfo
+    {
+        public NativePoint ptReserved;
+        public NativePoint ptMaxSize;
+        public NativePoint ptMaxPosition;
+        public NativePoint ptMinTrackSize;
+        public NativePoint ptMaxTrackSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    private struct MonitorInfo
+    {
+        public int cbSize;
+        public NativeRect rcMonitor;
+        public NativeRect rcWork;
+        public uint dwFlags;
     }
 }
