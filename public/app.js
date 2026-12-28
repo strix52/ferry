@@ -52,6 +52,7 @@ let filterTerm = "";
 let filterDebounceTimer = null;
 let savedScrollTop = 0;
 let isFiltering = false;
+let hasLoadedHistory = false;
 
 // ---- helpers ----
 function fmtBytes(n) {
@@ -114,6 +115,36 @@ function fileIconId(name) {
 }
 function atBottom() { return scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight < 90; }
 function scrollDown() { scrollArea.scrollTop = scrollArea.scrollHeight; }
+function scrollToNewOrBottom(smooth = false) {
+  const sep = thread.querySelector(".new-sep");
+  if (sep) {
+    sep.scrollIntoView({ block: "start", behavior: smooth ? "smooth" : "auto" });
+    return;
+  }
+  if (smooth) scrollArea.scrollTo({ top: scrollArea.scrollHeight, behavior: "smooth" });
+  else scrollDown();
+}
+function captureScrollAnchor() {
+  const areaTop = scrollArea.getBoundingClientRect().top;
+  for (const row of thread.querySelectorAll(".msg")) {
+    const rect = row.getBoundingClientRect();
+    if (rect.bottom > areaTop) {
+      return { id: row.dataset.id, offset: rect.top - areaTop, scrollTop: scrollArea.scrollTop };
+    }
+  }
+  return { id: null, offset: 0, scrollTop: scrollArea.scrollTop };
+}
+function restoreScrollAnchor(anchor) {
+  if (anchor && anchor.id) {
+    const row = thread.querySelector(`.msg[data-id="${anchor.id}"]`);
+    if (row) {
+      const areaTop = scrollArea.getBoundingClientRect().top;
+      scrollArea.scrollTop += (row.getBoundingClientRect().top - areaTop) - anchor.offset;
+      return;
+    }
+  }
+  scrollArea.scrollTop = anchor ? anchor.scrollTop : 0;
+}
 function latestMessageId() { return cachedMessages.length ? cachedMessages[cachedMessages.length - 1].id : 0; }
 function unreadMessages() { return cachedMessages.filter((m) => m.id > lastReadId); }
 function renderUnread() {
@@ -131,7 +162,7 @@ function saveDraftSoon() {
 }
 function clearDraft() { clearTimeout(draftTimer); localStorage.removeItem(DRAFT_KEY); }
 function markReadAtBottom() {
-  if (filterTerm) return;
+  if (filterTerm || document.visibilityState !== "visible") return;
   if (!atBottom()) return;
   const latest = latestMessageId();
   if (latest <= lastReadId) return;
@@ -167,16 +198,22 @@ function renderPins() {
     : "";
   strip.innerHTML = `<button class="pinned-toggle" type="button" aria-expanded="${pinsExpanded}">${icon("i-link", "ico ico-sm")} Pinned · ${pinnedItems.length}</button>${items}`;
 }
-async function applyPins(pins) {
-  pinnedItems = pins;
-  const pinnedById = new Map(pins.map((m) => [m.id, m.pinnedAt]));
-  cachedMessages.forEach((m) => { m.pinnedAt = pinnedById.get(m.id) || null; });
+function applyPins(pins) {
+  pinnedItems = pins || [];
+  const pinnedById = new Map(pinnedItems.map((m) => [m.id, m.pinnedAt]));
+  for (const m of cachedMessages) {
+    m.pinnedAt = pinnedById.get(m.id) || null;
+  }
   renderPins();
-  await loadHistory();
+  thread.querySelectorAll(".btn-pin").forEach((btn) => {
+    const isPinned = pinnedById.has(Number(btn.dataset.id));
+    btn.dataset.pinned = isPinned ? "true" : "false";
+    btn.textContent = isPinned ? "Unpin" : "Pin";
+  });
 }
 async function setPinned(id, pinned) {
   const result = await apiJson(`/api/messages/${id}/pin`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pinned }) });
-  await applyPins(result.pins);
+  applyPins(result.pins);
 }
 function dragFilename(m) {
   if (m.kind === "file") return m.filename;
@@ -301,16 +338,21 @@ function addMessage(m) {
   const emptyEl = thread.querySelector(".empty");
   if (emptyEl) emptyEl.remove();
 
+  const visible = document.visibilityState === "visible";
   const existing = thread.querySelector(`.msg[data-id="${m.id}"]`);
   if (existing) { existing.replaceWith(buildNode(m, null)); }
   else {
-    const stick = atBottom();
+    const stick = visible && atBottom();
     if (lastDayKey() !== dateKey(m.createdAt)) thread.appendChild(daySep(m.createdAt));
+    if (!filterTerm && !stick && m.id > lastReadId && !thread.querySelector(".new-sep")) {
+      thread.appendChild(newSep());
+    }
     thread.appendChild(buildNode(m, lastMsgInfo()));
     if (stick) scrollDown();
   }
   if (!filterTerm) {
-    if (atBottom()) markReadAtBottom(); else renderUnread();
+    if (visible && atBottom()) markReadAtBottom();
+    else renderUnread();
   } else {
     renderUnread();
   }
@@ -341,15 +383,27 @@ function renderThread(list) {
 }
 async function loadHistory() {
   const msgs = await apiJson("/api/messages");
+  const firstLoad = !hasLoadedHistory;
+  const wasAtBottom = firstLoad || atBottom();
+  const anchor = firstLoad || wasAtBottom ? null : captureScrollAnchor();
   cachedMessages = msgs;
   const latest = latestMessageId();
   if (lastReadId > latest) { lastReadId = 0; localStorage.setItem(READ_KEY, "0"); }
   if (!lastReadId && latest) { lastReadId = latest; localStorage.setItem(READ_KEY, String(latest)); }
   renderThread(visibleMessages());
-  const hasNew = !filterTerm && cachedMessages.some((m) => m.id > lastReadId);
-  if (!hasNew) scrollDown();
+  hasLoadedHistory = true;
+  if (!filterTerm) {
+    if (firstLoad || wasAtBottom) {
+      scrollToNewOrBottom(false);
+      markReadAtBottom();
+    } else {
+      restoreScrollAnchor(anchor);
+    }
+  } else {
+    restoreScrollAnchor(anchor);
+  }
 }
-async function loadPins() { pinnedItems = await apiJson("/api/pins"); renderPins(); }
+async function loadPins() { applyPins(await apiJson("/api/pins")); }
 
 // ---- sending ----
 async function sendText() {
@@ -730,6 +784,8 @@ function ensureConnected() {
     if (awayMs > 60000) {
       loadHistory().catch(() => {});
       loadPins().catch(() => {});
+    } else {
+      markReadAtBottom();
     }
     return;
   }
@@ -897,6 +953,10 @@ document.addEventListener("click", (e) => {
   }
 });
 scrollArea.addEventListener("scroll", markReadAtBottom);
+$("#unreadCount").addEventListener("click", () => {
+  scrollToNewOrBottom(true);
+  if (atBottom()) markReadAtBottom();
+});
 $("#uploadQueue").addEventListener("click", (e) => {
   const retry = e.target.closest(".queue-retry");
   const remove = e.target.closest(".queue-remove");
