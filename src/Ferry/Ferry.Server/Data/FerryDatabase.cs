@@ -302,7 +302,8 @@ public sealed class FerryDatabase : IDisposable
         }
     }
 
-    public CleanupResult TombstoneFileMessagesBefore(long cutoff)
+    /// <summary>With <paramref name="only"/>, removes just those files and never a pinned one.</summary>
+    public CleanupResult TombstoneFileMessagesBefore(long cutoff, IReadOnlySet<long>? only = null)
     {
         lock (_lock)
         {
@@ -311,7 +312,7 @@ public sealed class FerryDatabase : IDisposable
             using (var cmd = _connection.CreateCommand())
             {
                 cmd.CommandText = """
-                    SELECT id, stored_name, size
+                    SELECT id, stored_name, size, pinned_at
                     FROM messages
                     WHERE kind = 'file' AND deleted = 0 AND created_at < @cutoff;
                     """;
@@ -320,6 +321,7 @@ public sealed class FerryDatabase : IDisposable
                 while (reader.Read())
                 {
                     var id = reader.GetInt64(0);
+                    if (only != null && (!only.Contains(id) || !reader.IsDBNull(3))) continue;
                     var storedName = reader.IsDBNull(1) ? null : reader.GetString(1);
                     var size = reader.IsDBNull(2) ? 0L : reader.GetInt64(2);
                     rowsToTombstone.Add((id, storedName, size));

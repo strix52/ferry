@@ -828,6 +828,28 @@ test("auth rotation unpairs phone but not laptop, and newCode() does not unpair 
   lap.destroy();
 });
 
+test("old phone items do not undo a replaced code; a new one does", async () => {
+  const rows = [{ id: 7, kind: "text", text: "old", senderId: "phone-1", senderName: "Phone", createdAt: 1 }];
+  const env = loadEnv({
+    url: "http://127.0.0.1:8787/",
+    fetchImpl: async (reqUrl) => ({
+      ok: true, status: 200,
+      text: async () => reqUrl === "/api/messages" ? JSON.stringify(rows) : reqUrl === "/api/pins" ? "[]" : "{}",
+    }),
+  });
+  const { host, app } = env.createHost();
+  host.attach(app);
+  await host._internal.loadHistory();
+  assert.equal(host.S.paired, true);
+  await host.back.newCode();
+  await host._internal.loadHistory();
+  assert.equal(host.S.paired, false);
+  rows.push({ ...rows[0], id: 8, text: "new", createdAt: 2 });
+  await host._internal.loadHistory();
+  assert.equal(host.S.paired, true);
+  host.destroy();
+});
+
 test("phone tells a refused token apart from an unreachable laptop on socket close", async () => {
   // Refused token -> /api/info says paired: false -> unpairs
   const refusedEnv = loadEnv({
@@ -1234,7 +1256,7 @@ test("pairTicket keeps full token in url/QR while shortening displayed code for 
   assert.equal(html.includes(longToken), false);
 });
 
-test("cleanup posts days and reloads history", async () => {
+test("cleanup posts the ids the user saw and reloads history", async () => {
   const calls = [];
   const env = loadEnv({
     url: "http://127.0.0.1:8787/",
@@ -1249,11 +1271,10 @@ test("cleanup posts days and reloads history", async () => {
   await new Promise(setImmediate);
   calls.length = 0;
 
-  app.pick = { cut: "15", days: 60 };
   await host.back.cleanup(["1"]);
   assert.equal(calls[0].url, "/api/cleanup");
   assert.equal(calls[0].method, "POST");
-  assert.deepEqual(JSON.parse(calls[0].body), { days: 15 });
+  assert.deepEqual(JSON.parse(calls[0].body), { days: 0, ids: [1] });
   assert.ok(calls.some((c) => c.url === "/api/messages" && c.method === "GET"));
   host.destroy();
 });

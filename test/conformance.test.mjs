@@ -27,6 +27,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { mkdtemp, rm, readdir } from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test, { after, before } from "node:test";
@@ -524,6 +525,22 @@ test("cleanup tombstones old file messages and leaves the row visible", async ()
   assert.equal((await api(`/api/download/${id}`)).status, 404);
 });
 
+test("cleanup with ids removes only those files and never a pinned one", async () => {
+  const [picked, pinned, other] = [await upload("picked.bin", Buffer.alloc(8)), await upload("pinned.bin", Buffer.alloc(8)), await upload("other.bin", Buffer.alloc(8))];
+  const json = (body, method = "POST") => ({ method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  assert.equal((await api(`/api/messages/${pinned}/pin`, json({ pinned: true }, "PUT"))).status, 200);
+  await new Promise((r) => setTimeout(r, 5));
+
+  assert.equal((await api("/api/cleanup", json({ days: 0, ids: "all" }))).status, 400);
+  assert.equal((await api("/api/cleanup", json({ days: 0, ids: [] }))).body.removed, 0);
+  assert.equal((await api("/api/cleanup", json({ days: 0, ids: [picked, pinned] }))).body.removed, 1);
+
+  const { body: messages } = await api("/api/messages");
+  const gone = (id) => messages.find((m) => m.id === id).deleted;
+  assert.deepEqual([gone(picked), gone(pinned), gone(other)], [true, false, false]);
+  await api(`/api/messages/${pinned}/pin`, json({ pinned: false }, "PUT"));
+});
+
 test("cleanup leaves text messages alone", async () => {
   const id = await postText("text survives cleanup");
   await api("/api/cleanup", {
@@ -655,7 +672,7 @@ test("/ serves the phone client as html", async () => {
 
 test("static assets carry the content type the browser needs", async () => {
   for (const [file, pattern] of [
-    ["/app.js", /^text\/javascript/],
+    ["/ui.js", /^text\/javascript/],
     ["/style.css", /^text\/css/],
   ]) {
     const response = await fetch(`${base}${file}`);
@@ -671,10 +688,18 @@ test("a missing asset is a json 404, not an html error page", async () => {
 });
 
 test("traversal out of the public directory is refused", async () => {
-  for (const attempt of ["/../server.js", "/%2e%2e/server.js", "/..%2fserver.js"]) {
-    const response = await fetch(`${base}${attempt}`);
-    assert.ok(response.status === 403 || response.status === 404, `${attempt} gave ${response.status}`);
-    assert.doesNotMatch(await response.text(), /DatabaseSync|createServer/, `${attempt} leaked source`);
+  // fetch() resolves "/../x" to "/x" before sending, so these go out raw.
+  const raw = (target) => new Promise((resolve, reject) => {
+    const { hostname, port } = new URL(base);
+    http.get({ hostname, port, path: target }, (res) => {
+      let text = "";
+      res.on("data", (c) => { text += c; }).on("end", () => resolve({ status: res.statusCode, text }));
+    }).on("error", reject);
+  });
+  for (const attempt of ["/../package.json", "/%2e%2e/package.json", "/..%2fpackage.json", "/..%5cpackage.json"]) {
+    const { status, text } = await raw(attempt);
+    assert.ok(status === 403 || status === 404, `${attempt} gave ${status}`);
+    assert.doesNotMatch(text, /devDependencies/, `${attempt} leaked source`);
   }
 });
 

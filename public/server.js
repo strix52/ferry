@@ -13,6 +13,8 @@
   const LEGACY_THEME_KEY = 'ferry_theme';
   const OTHER_NAME_KEY = 'ferry_other_name_v1';
   const LAPTOP_PAIRED_KEY = 'ferry_laptop_paired_v1';
+  /* newest item when the code was replaced: older ones do not prove a phone is paired */
+  const REPLACED_AT_KEY = 'ferry_code_replaced_at_id_v1';
   const DARK_BG = '#0a1c15';
   const LIGHT_BG = '#d5e4da';
   const THUMBABLE = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp']);
@@ -369,7 +371,7 @@
 
     function setLaptopPaired(val) {
       if (dev !== 'L') return;
-      if (val) lsSet(LAPTOP_PAIRED_KEY, '1');
+      if (val) { lsSet(LAPTOP_PAIRED_KEY, '1'); lsRemove(REPLACED_AT_KEY); }
       else lsRemove(LAPTOP_PAIRED_KEY);
       if (S.paired !== val) {
         S.paired = val;
@@ -679,7 +681,7 @@
         let sawOther = false;
         for (let k = msgs.length - 1; k >= 0; k--) {
           if (msgs[k].senderId !== device.id) {
-            sawOther = true;
+            sawOther = Number(msgs[k].id) > Number(lsGet(REPLACED_AT_KEY) || 0);
             if (!otherPresent && msgs[k].senderName) setOtherName(msgs[k].senderName);
             break;
           }
@@ -1251,25 +1253,11 @@
       async cleanup(ids) {
         const list = (Array.isArray(ids) ? ids : [ids]).map(String);
         if (!list.length) return;
-        let days = null;
-        if (app?.pick) {
-          const n = app.pick.cut === 'c' ? Number(app.pick.days) : Number(app.pick.cut);
-          if (Number.isInteger(n) && n >= 1 && n <= 3650) days = n;
-        }
-        if (days === null) {
-          const want = new Set(list);
-          let maxAt = 0;
-          for (const item of S.items) {
-            for (const r of item.parts || [item]) {
-              if (want.has(String(r.id)) && r.at > maxAt) maxAt = r.at;
-            }
-          }
-          days = maxAt ? Math.max(0, Math.min(3650, Math.floor((Date.now() - maxAt) / 86400000))) : 0;
-        }
+        /* the ids are the choice the user saw; the server skips any that got a pin since */
         const res = await apiFetch('/api/cleanup', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ days }),
+          body: JSON.stringify({ days: 0, ids: list.map(Number) }),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         await Promise.all([loadHistory(), refreshStorage().catch(() => {})]);
@@ -1504,7 +1492,11 @@
               } catch {}
             }
           }
-          if (dev === 'L') setLaptopPaired(false);
+          if (dev === 'L') {
+            const newest = S.items.flatMap(i => i.parts || [i]).reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
+            lsSet(REPLACED_AT_KEY, String(newest));
+            setLaptopPaired(false);
+          }
           rotated = true;
           app?.changed?.();
         } finally {

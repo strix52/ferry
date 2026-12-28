@@ -541,11 +541,27 @@ public sealed class FerryEndpoints
                     return;
                 }
 
+                // Optional: the exact files the user was shown. Without it, every old file goes, as before.
+                HashSet<long>? only = null;
+                if (doc.RootElement.TryGetProperty("ids", out var onlyProp))
+                {
+                    if (onlyProp.ValueKind != JsonValueKind.Array)
+                    {
+                        await SendErrorAsync(context, 400, "ids must be a list");
+                        return;
+                    }
+                    only = [];
+                    foreach (var item in onlyProp.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.Number && item.TryGetInt64(out var id)) only.Add(id);
+                    }
+                }
+
                 var cutoff = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - (long)(days * 86400000.0);
                 CleanupResult result;
                 lock (_publishLock)
                 {
-                    result = _db.TombstoneFileMessagesBefore(cutoff);
+                    result = _db.TombstoneFileMessagesBefore(cutoff, only);
                     _hub.Broadcast(new { type = "cleanup", removed = result.Removed });
                     _hub.Broadcast(new { type = "storage", storage = _db.GetStorageStats(_storageLimitBytes) });
                 }
