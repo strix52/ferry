@@ -14,7 +14,7 @@ if (!device) {
 }
 function saveDevice() { localStorage.setItem(ID_KEY, JSON.stringify(device)); }
 saveDevice();
-const isLocalhost = ["localhost", "127.0.0.1"].includes(location.hostname);
+const isLocalhost = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
 const AUTH_KEY = "ferry_token";
 const startupUrl = new URL(location.href);
 let authToken = startupUrl.searchParams.get("token") || localStorage.getItem(AUTH_KEY) || "";
@@ -135,6 +135,12 @@ function linkify(s) {
   return out;
 }
 function icon(id, cls = "ico") { return `<svg class="${cls}"><use href="#${id}"/></svg>`; }
+function readAuthToken() {
+  // Another tab may have scanned a newer QR.
+  authToken = localStorage.getItem(AUTH_KEY) || authToken;
+  return authToken;
+}
+
 function authQuery() { return authToken ? `token=${encodeURIComponent(authToken)}` : ""; }
 function withAuth(url) {
   if (!authToken) return url;
@@ -144,7 +150,8 @@ function withAuth(url) {
 }
 async function apiFetch(url, opts = {}) {
   const headers = new Headers(opts.headers || {});
-  if (authToken) headers.set("X-Ferry-Token", authToken);
+  const token = readAuthToken();
+  if (token) headers.set("X-Ferry-Token", token);
   const pathname = new URL(url, location.href).pathname;
   const res = await fetch(url, { ...opts, headers });
   if (res.status === 401) {
@@ -702,10 +709,11 @@ function processUploadQueue() {
   entry.status = "uploading";
   renderUploadQueue();
   const q = new URLSearchParams({ name: entry.file.name, senderId: device.id, senderName: device.name });
-  if (authToken) q.set("token", authToken);
+  const token = readAuthToken();
+  if (token) q.set("token", token);
   const xhr = entry.xhr = new XMLHttpRequest();
   xhr.open("POST", `/api/upload?${q}`);
-  if (authToken) xhr.setRequestHeader("X-Ferry-Token", authToken);
+  if (token) xhr.setRequestHeader("X-Ferry-Token", token);
   xhr.upload.onprogress = (event) => {
     if (!event.lengthComputable) return;
     entry.progress = Math.round((event.loaded / event.total) * 100);
@@ -1116,7 +1124,9 @@ function reconnectWS() {
 
 async function checkPairing() {
   try {
+    const token = readAuthToken();
     const info = await apiJson("/api/info");
+    if (token !== readAuthToken() || currentWs?.readyState === WebSocket.OPEN) return;
     if (!info.auth) return;
     if (info.auth.paired) clearAuthRequired();
     else showAuthRequired();
@@ -1131,8 +1141,7 @@ function connectWS() {
     return;
   }
 
-  // Another tab may have scanned a newer QR.
-  authToken = localStorage.getItem(AUTH_KEY) || authToken;
+  readAuthToken();
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const qs = authQuery();
   const params = new URLSearchParams(qs);
