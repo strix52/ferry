@@ -53,6 +53,15 @@ let filterDebounceTimer = null;
 let savedScrollTop = 0;
 let isFiltering = false;
 let hasLoadedHistory = false;
+let historyLoaded = false;
+let pinsLoaded = false;
+let historyLoadSeq = 0;
+let historyLoadInFlight = 0;
+let pinsLoadInFlight = 0;
+const pendingWsByLoad = new Map();
+let authRequired = false;
+let storageWarningText = "";
+let rotatingAuth = false;
 let sendInFlight = false;
 const pendingSentIds = new Map();
 
@@ -88,20 +97,41 @@ function withAuth(url) {
 async function apiFetch(url, opts = {}) {
   const headers = new Headers(opts.headers || {});
   if (authToken) headers.set("X-Ferry-Token", authToken);
+  const pathname = new URL(url, location.href).pathname;
   const res = await fetch(url, { ...opts, headers });
   if (res.status === 401) {
     showAuthRequired();
     throw new Error("pairing required");
+  }
+  if (res.ok && pathname !== "/api/info") {
+    clearAuthRequired();
   }
   return res;
 }
 async function apiJson(url, opts = {}) {
   return (await apiFetch(url, opts)).json();
 }
-function showAuthRequired() {
+function renderReminder() {
   const rem = $("#reminder");
-  rem.innerHTML = `${icon("i-warn", "ico ico-sm")}<span>On your laptop: Connect → scan QR.</span>`;
-  rem.classList.remove("hidden");
+  if (authRequired) {
+    rem.innerHTML = `${icon("i-warn", "ico ico-sm")}<span>On your laptop: Connect → scan QR.</span>`;
+    rem.classList.remove("hidden");
+  } else if (storageWarningText) {
+    rem.innerHTML = `${icon("i-warn", "ico ico-sm")}<span>${escapeHtml(storageWarningText)}</span>`;
+    rem.classList.remove("hidden");
+  } else {
+    rem.classList.add("hidden");
+    rem.innerHTML = "";
+  }
+}
+function showAuthRequired() {
+  authRequired = true;
+  renderReminder();
+}
+function clearAuthRequired() {
+  if (!authRequired) return;
+  authRequired = false;
+  renderReminder();
 }
 
 const THUMBABLE = ["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "svg"];
@@ -360,7 +390,12 @@ function visibleMessages() {
     (m.text || "").toLowerCase().includes(t) ||
     (m.filename || "").toLowerCase().includes(t));
 }
-function addMessage(m) {
+function addMessage(m, fromSocket = false) {
+  if (fromSocket) {
+    for (const map of pendingWsByLoad.values()) {
+      map.set(m.id, m);
+    }
+  }
   resolveSentMessage(m.id);
   const i = cachedMessages.findIndex((x) => x.id === m.id);
   if (i >= 0) cachedMessages[i] = m; else cachedMessages.push(m);
@@ -421,7 +456,25 @@ function renderThread(list) {
   renderUnread();
 }
 async function loadHistory() {
-  const msgs = await apiJson("/api/messages");
+  const seq = ++historyLoadSeq;
+  historyLoadInFlight++;
+  const arrived = new Map();
+  pendingWsByLoad.set(seq, arrived);
+  let msgs;
+  try {
+    msgs = await apiJson("/api/messages");
+  } finally {
+    pendingWsByLoad.delete(seq);
+    historyLoadInFlight--;
+  }
+  if (seq !== historyLoadSeq) return;
+  if (arrived.size) {
+    const byId = new Map(msgs.map((m) => [m.id, m]));
+    for (const [id, m] of arrived) {
+      if (!byId.has(id)) byId.set(id, m);
+    }
+    msgs = [...byId.values()].sort((a, b) => a.id - b.id);
+  }
   const firstLoad = !hasLoadedHistory;
   const wasAtBottom = firstLoad || atBottom();
   const anchor = firstLoad || wasAtBottom ? null : captureScrollAnchor();
@@ -432,6 +485,7 @@ async function loadHistory() {
   if (!lastReadId && latest) { lastReadId = latest; localStorage.setItem(READ_KEY, String(latest)); }
   renderThread(visibleMessages());
   hasLoadedHistory = true;
+  historyLoaded = true;
   if (!filterTerm) {
     if (firstLoad || wasAtBottom) {
       scrollToNewOrBottom(false);
@@ -443,7 +497,16 @@ async function loadHistory() {
     restoreScrollAnchor(anchor);
   }
 }
-async function loadPins() { applyPins(await apiJson("/api/pins")); }
+async function loadPins() {
+  pinsLoadInFlight++;
+  try {
+    const pins = await apiJson("/api/pins");
+    pinsLoaded = true;
+    applyPins(pins);
+  } finally {
+    pinsLoadInFlight--;
+  }
+}
 
 // ---- sending ----
 async function sendText() {
@@ -593,7 +656,13 @@ function processUploadQueue() {
     processUploadQueue();
   };
   xhr.onload = () => {
+    if (xhr.status === 401) {
+      showAuthRequired();
+      finish("Pairing required");
+      return;
+    }
     if (xhr.status >= 200 && xhr.status < 300) {
+      clearAuthRequired();
       try {
         const data = JSON.parse(xhr.responseText || "{}");
         if (data && data.id != null) watchSentMessage(data.id);
@@ -641,11 +710,10 @@ async function refreshStorage(stats) {
   fill.style.setProperty("--progress", String(pct / 100));
   fill.classList.toggle("warn", s.overLimit);
 
-  const rem = $("#reminder");
-  if (s.overLimit) {
-    rem.innerHTML = `${icon("i-warn", "ico ico-sm")}<span>${fmtBytes(s.fileBytes)} of ${fmtBytes(s.limitBytes)} used. Clean up in Settings.</span>`;
-    rem.classList.remove("hidden");
-  } else rem.classList.add("hidden");
+  storageWarningText = s.overLimit
+    ? `${fmtBytes(s.fileBytes)} of ${fmtBytes(s.limitBytes)} used. Clean up in Settings.`
+    : "";
+  renderReminder();
 }
 
 // cleanup smart control
@@ -810,8 +878,10 @@ async function refreshAuthStatus() {
   try {
     const info = await apiJson("/api/info");
     lastInfo = info;
-    status.textContent = authToken || isLocalhost ? "Paired" : "Not paired";
-    status.classList.toggle("ok", !!(authToken || isLocalhost));
+    const paired = info && info.auth ? !!info.auth.paired : !!(authToken || isLocalhost);
+    if (paired) clearAuthRequired();
+    status.textContent = paired ? "Paired" : "Not paired";
+    status.classList.toggle("ok", paired);
   } catch {
     status.textContent = "Scan the laptop QR.";
     status.classList.remove("ok");
@@ -845,14 +915,27 @@ async function rotateSharedToken() {
     return;
   }
   disarmRotate();
-  const data = await apiJson("/api/auth/rotate", { method: "POST" });
-  const newUrl = new URL(data.info.primary);
-  authToken = newUrl.searchParams.get("token") || authToken;
-  if (authToken) localStorage.setItem(AUTH_KEY, authToken);
-  lastInfo = data.info;
-  $("#authImpact").textContent = "Rotated. Scan the new QR.";
-  refreshAuthStatus();
-  connectWS();
+  rotatingAuth = true;
+  let rotated = false;
+  try {
+    const data = await apiJson("/api/auth/rotate", { method: "POST" });
+    if (data && data.info && data.info.primary) {
+      const newUrl = new URL(data.info.primary);
+      authToken = newUrl.searchParams.get("token") || authToken;
+      if (authToken) localStorage.setItem(AUTH_KEY, authToken);
+      lastInfo = data.info;
+    }
+    rotated = true;
+    clearAuthRequired();
+    $("#authImpact").textContent = "Rotated. Scan the new QR.";
+    refreshAuthStatus();
+    reconnectWS();
+  } finally {
+    rotatingAuth = false;
+    if (!rotated && !currentWs && document.visibilityState === "visible") {
+      connectWS();
+    }
+  }
 }
 
 // ---- theme (light / dark / system) ----
@@ -889,7 +972,7 @@ function renderPresence(list) {
   dot.textContent = others.length === 1 ? `● ${others[0].name}` :
     others.length > 1 ? `● ${others.length} attached` : "";
 }
-let wsFirstConnect = true;
+let hasConnectedOnce = false;
 
 function reconnectDelay() {
   const base = authToken ? 1000 : 5000;
@@ -898,14 +981,21 @@ function reconnectDelay() {
   return Math.random() * ceiling;   // full jitter
 }
 
-function ensureConnected() {
+function clearReconnectTimer() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function ensureConnected(forceSync = false) {
   if (document.visibilityState !== "visible") return;
   const awayMs = hiddenSince ? Date.now() - hiddenSince : 0;
   hiddenSince = 0;
 
   const state = currentWs ? currentWs.readyState : WebSocket.CLOSED;
   if (state === WebSocket.OPEN) {
-    if (awayMs > 60000) {
+    if (forceSync || awayMs > 5000 || !historyLoaded) {
       loadHistory().catch(() => {});
       loadPins().catch(() => {});
     } else {
@@ -916,18 +1006,27 @@ function ensureConnected() {
   if (state === WebSocket.CONNECTING) return;
 
   setConn(false);
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
+  clearReconnectTimer();
   connectWS();
 }
 
-function connectWS() {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
+function reconnectWS() {
+  clearReconnectTimer();
+  const prev = currentWs;
+  currentWs = null;
+  if (prev) {
+    try { prev.close(); } catch {}
   }
+  reconnectAttempts = 0;
+  setConn(false);
+  if (document.visibilityState === "visible") {
+    connectWS();
+  }
+}
+
+function connectWS() {
+  clearReconnectTimer();
+  if (document.visibilityState === "hidden") return;
   if (currentWs && (currentWs.readyState === WebSocket.CONNECTING || currentWs.readyState === WebSocket.OPEN)) {
     return;
   }
@@ -940,32 +1039,42 @@ function connectWS() {
   const ws = new WebSocket(`${proto}://${location.host}/ws?${params}`);
   currentWs = ws;
   ws.onopen = () => {
+    if (ws !== currentWs) return;
     reconnectAttempts = 0;
     setConn(true);
     // A fresh socket may have missed broadcasts while we were away
-    // (background tab, Doze, WiFi roam): catch up instead of staying stale.
-    if (!wsFirstConnect) {
+    // (background tab, Doze, WiFi roam) or after a failed first load.
+    if (hasConnectedOnce || (!historyLoaded && historyLoadInFlight === 0)) {
       loadHistory().catch(() => {});
+    }
+    if (hasConnectedOnce || (!pinsLoaded && pinsLoadInFlight === 0)) {
       loadPins().catch(() => {});
     }
-    wsFirstConnect = false;
+    hasConnectedOnce = true;
   };
   ws.onmessage = (ev) => {
+    if (ws !== currentWs) return;
     if (typeof ev.data !== "string" || !ev.data) return;
     let data;
     try { data = JSON.parse(ev.data); } catch { return; }
-    if (data.type === "message") addMessage(data.message);
+    if (data.type === "message") addMessage(data.message, true);
     else if (data.type === "pins") applyPins(data.pins);
     else if (data.type === "storage") refreshStorage(data.storage);
-    else if (data.type === "cleanup") loadHistory();
+    else if (data.type === "cleanup") loadHistory().catch(() => {});
     else if (data.type === "presence") renderPresence(data.presence || []);
-    else if (data.type === "auth") showAuthRequired();
+    else if (data.type === "auth") {
+      if (!rotatingAuth) showAuthRequired();
+    }
   };
   ws.onclose = () => {
     if (ws !== currentWs) return;
+    currentWs = null;
     setConn(false);
+    if (rotatingAuth) return;
     reconnectAttempts++;
-    reconnectTimer = setTimeout(connectWS, reconnectDelay());
+    if (document.visibilityState === "visible") {
+      reconnectTimer = setTimeout(connectWS, reconnectDelay());
+    }
   };
 }
 
@@ -1091,7 +1200,11 @@ $("#uploadQueue").addEventListener("click", (e) => {
 // device rename (from settings)
 function commitDeviceName() {
   const v = $("#deviceNameInput").value.trim().slice(0, 40);
-  if (v && v !== device.name) { device.name = v; saveDevice(); setConn($("#connDot").classList.contains("on")); }
+  if (v && v !== device.name) {
+    device.name = v;
+    saveDevice();
+    reconnectWS();
+  }
 }
 $("#deviceNameInput").addEventListener("change", commitDeviceName);
 $("#deviceNameInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { commitDeviceName(); e.target.blur(); } });
@@ -1285,13 +1398,19 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
     hiddenSince = Date.now();
+    clearReconnectTimer();
     saveDraftNow();
     return;
   }
   ensureConnected();
 });
+window.addEventListener("online", () => {
+  if (document.visibilityState !== "visible") return;
+  reconnectAttempts = 0;
+  ensureConnected(true);
+});
 window.addEventListener("pagehide", saveDraftNow);
-window.addEventListener("pageshow", ensureConnected);
+window.addEventListener("pageshow", () => ensureConnected());
 wireCleanup();
 
 // ---- boot ----
