@@ -283,6 +283,7 @@ body {
 /* ============================================================ THREAD */
 #scrollableArea {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   position: relative;
   padding: 14px 18px 8px;
@@ -537,10 +538,21 @@ body {
   position: relative; z-index: 40;
 }
 #uploadQueue {
-  max-width: 860px; margin: 0 auto 12px;
-  display: flex; flex-direction: column; gap: 7px;
+  flex: none;
+  width: 100%;
+  max-width: 896px;
+  margin: 0 auto;
+  padding: 8px 18px;
+  max-height: min(32dvh, 220px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  border-top: 1px solid var(--line);
 }
 .upload-row {
+  flex: none;
   display: grid; grid-template-columns: 46px minmax(0, 1fr) auto; align-items: center; gap: 12px;
   padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px;
   background: var(--elev-1); font-size: 12px;
@@ -923,7 +935,7 @@ body {
   .card.has-thumb .card-actions { padding-top: 8px; }
   #pinnedStrip { margin-top: 6px; }
   .pinned-toggle { min-height: 48px; }
-  #uploadQueue { margin-bottom: 8px; }
+  #uploadQueue { padding: 6px 8px; max-height: min(30dvh, 180px); }
   .upload-row, .upload-row.active { grid-template-columns: 42px minmax(0, 1fr); padding: 10px; gap: 9px; }
   .transfer-preview, .transfer-glyph { width: 42px; height: 42px; }
   .upload-row > .act { grid-column: 2; justify-self: start; min-height: 48px; }

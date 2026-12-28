@@ -424,7 +424,43 @@ async function uploadFiles(files) {
   }
   enqueueFiles(files);
 }
+function revokeUploadPreview(entry) {
+  if (entry && entry.previewUrl) {
+    URL.revokeObjectURL(entry.previewUrl);
+    entry.previewUrl = "";
+  }
+}
+function syncUploadPreviews() {
+  const keep = new Set();
+  const active = uploadQueue.find((entry) => entry.status === "uploading");
+  if (active) keep.add(active);
+  let waitingCount = 0;
+  for (const entry of uploadQueue) {
+    if (entry.status === "waiting" && waitingCount < 2) {
+      keep.add(entry);
+      waitingCount++;
+    }
+  }
+  for (const entry of uploadQueue) {
+    if (keep.has(entry)) {
+      if (!entry.previewUrl && isThumbable(entry.file.name)) {
+        entry.previewUrl = URL.createObjectURL(entry.file);
+      }
+    } else {
+      revokeUploadPreview(entry);
+    }
+  }
+}
+function updateUploadProgress(entry) {
+  const row = $("#uploadQueue").querySelector(`.upload-row[data-id="${entry.id}"]`);
+  if (!row) return;
+  const bar = row.querySelector(".upload-progress span");
+  if (bar) bar.style.setProperty("--progress", String(entry.progress / 100));
+  const pct = row.querySelector(".upload-percent");
+  if (pct) pct.textContent = `${entry.progress}%`;
+}
 function renderUploadQueue() {
+  syncUploadPreviews();
   const box = $("#uploadQueue");
   box.classList.toggle("hidden", uploadQueue.length === 0);
   box.innerHTML = uploadQueue.map((entry) => {
@@ -434,7 +470,7 @@ function renderUploadQueue() {
     const visual = entry.previewUrl
       ? `<img class="transfer-preview" src="${entry.previewUrl}" alt="" />`
       : `<span class="transfer-glyph">${icon(fileIconId(entry.file.name))}</span>`;
-    return `<div class="upload-row ${entry.status === "uploading" ? "active" : ""}">
+    return `<div class="upload-row ${entry.status === "uploading" ? "active" : ""}" data-id="${entry.id}">
       ${visual}
       <div class="transfer-copy"><strong class="upload-name">${escapeHtml(entry.file.name)}</strong>${status}${progress}</div>
       ${action}
@@ -442,15 +478,14 @@ function renderUploadQueue() {
   }).join("");
 }
 function enqueueFiles(files) {
-  const bulk = files.length > 50;
   for (const file of files) uploadQueue.push({
     id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
     file,
-    previewUrl: (!bulk && isThumbable(file.name)) ? URL.createObjectURL(file) : "",
+    previewUrl: "",
     status: "waiting", progress: 0, error: "", xhr: null,
   });
-  renderUploadQueue();
-  processUploadQueue();
+  if (uploadRunning) renderUploadQueue();
+  else processUploadQueue();
 }
 function processUploadQueue() {
   if (uploadRunning) return;
@@ -467,14 +502,25 @@ function processUploadQueue() {
   xhr.upload.onprogress = (event) => {
     if (!event.lengthComputable) return;
     entry.progress = Math.round((event.loaded / event.total) * 100);
-    renderUploadQueue();
+    updateUploadProgress(entry);
   };
+  let settled = false;
   const finish = (failed = "") => {
+    if (settled) return;
+    settled = true;
     uploadRunning = false;
-    if (!uploadQueue.includes(entry)) { processUploadQueue(); return; }
-    if (failed) { entry.status = "failed"; entry.error = failed; entry.xhr = null; }
-    else {
-      if (entry.previewUrl) URL.revokeObjectURL(entry.previewUrl);
+    entry.xhr = null;
+    if (!uploadQueue.includes(entry)) {
+      revokeUploadPreview(entry);
+      processUploadQueue();
+      return;
+    }
+    if (failed) {
+      entry.status = "failed";
+      entry.error = failed;
+      revokeUploadPreview(entry);
+    } else {
+      revokeUploadPreview(entry);
       uploadQueue = uploadQueue.filter((item) => item !== entry);
     }
     renderUploadQueue();
@@ -488,9 +534,11 @@ function processUploadQueue() {
 function removeQueuedUpload(id) {
   const entry = uploadQueue.find((item) => item.id === id);
   if (!entry) return;
-  if (entry.status === "uploading") entry.xhr?.abort();
-  if (entry.previewUrl) URL.revokeObjectURL(entry.previewUrl);
+  const wasUploading = entry.status === "uploading";
+  const xhr = entry.xhr;
   uploadQueue = uploadQueue.filter((item) => item !== entry);
+  revokeUploadPreview(entry);
+  if (wasUploading && xhr) xhr.abort();
   renderUploadQueue();
   processUploadQueue();
 }
