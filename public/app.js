@@ -44,6 +44,7 @@ let lastReadId = Number(localStorage.getItem(READ_KEY) || 0);
 let draftTimer = null;
 let uploadQueue = [];
 let uploadRunning = false;
+let activeUploadEntry = null;
 let currentWs = null;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
@@ -661,6 +662,7 @@ function processUploadQueue() {
   const entry = uploadQueue.find((item) => item.status === "waiting");
   if (!entry) return;
   uploadRunning = true;
+  activeUploadEntry = entry;
   entry.status = "uploading";
   renderUploadQueue();
   const q = new URLSearchParams({ name: entry.file.name, senderId: device.id, senderName: device.name });
@@ -677,7 +679,10 @@ function processUploadQueue() {
   const finish = (failed = "") => {
     if (settled) return;
     settled = true;
-    uploadRunning = false;
+    if (activeUploadEntry === entry) {
+      uploadRunning = false;
+      activeUploadEntry = null;
+    }
     entry.xhr = null;
     if (!uploadQueue.includes(entry)) {
       revokeUploadPreview(entry);
@@ -723,7 +728,14 @@ function removeQueuedUpload(id) {
   const xhr = entry.xhr;
   uploadQueue = uploadQueue.filter((item) => item !== entry);
   revokeUploadPreview(entry);
-  if (wasUploading && xhr) xhr.abort();
+  if (wasUploading) {
+    if (activeUploadEntry === entry) {
+      uploadRunning = false;
+      activeUploadEntry = null;
+    }
+    entry.xhr = null;
+    if (xhr) xhr.abort();
+  }
   renderUploadQueue();
   processUploadQueue();
 }
