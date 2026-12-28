@@ -44,6 +44,7 @@ let lastReadId = Number(localStorage.getItem(READ_KEY) || 0);
 let draftTimer = null;
 let uploadQueue = [];
 let uploadRunning = false;
+let activeUploadEntry = null;
 let currentWs = null;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
@@ -52,6 +53,18 @@ let filterTerm = "";
 let filterDebounceTimer = null;
 let savedScrollTop = 0;
 let isFiltering = false;
+let hasLoadedHistory = false;
+let historyLoaded = false;
+let pinsLoaded = false;
+let historyLoadSeq = 0;
+let historyLoadInFlight = 0;
+let pinsLoadInFlight = 0;
+const pendingWsByLoad = new Map();
+let authRequired = false;
+let storageWarningText = "";
+let rotatingAuth = false;
+let sendInFlight = false;
+const pendingSentIds = new Map();
 
 // ---- helpers ----
 function fmtBytes(n) {
@@ -71,8 +84,50 @@ function dayLabel(ts) {
 function escapeHtml(s) {
   return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
+function trimUrlTrailing(url) {
+  let end = url.length;
+  while (end > 0) {
+    const ch = url[end - 1];
+    if (".,;:!?'".includes(ch)) {
+      end--;
+      continue;
+    }
+    if (ch === ")" || ch === "]") {
+      const open = ch === ")" ? "(" : "[";
+      let opens = 0, closes = 0;
+      for (let i = 0; i < end; i++) {
+        if (url[i] === open) opens++;
+        else if (url[i] === ch) closes++;
+      }
+      if (closes > opens) {
+        end--;
+        continue;
+      }
+    }
+    break;
+  }
+  return url.slice(0, end);
+}
 function linkify(s) {
-  return escapeHtml(s).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+  const re = /https?:\/\/[^\s<>"]+/g;
+  let out = "";
+  let last = 0;
+  for (const m of s.matchAll(re)) {
+    const start = m.index;
+    const raw = m[0];
+    const url = trimUrlTrailing(raw);
+    out += escapeHtml(s.slice(last, start));
+    if (/^https?:\/\/.+/.test(url)) {
+      const safe = escapeHtml(url);
+      out += `<a href="${safe}" target="_blank" rel="noopener">${safe}</a>`;
+      last = start + url.length;
+    } else {
+      out += escapeHtml(raw);
+      last = start + raw.length;
+    }
+  }
+  out += escapeHtml(s.slice(last));
+  return out;
 }
 function icon(id, cls = "ico") { return `<svg class="${cls}"><use href="#${id}"/></svg>`; }
 function authQuery() { return authToken ? `token=${encodeURIComponent(authToken)}` : ""; }
@@ -85,28 +140,49 @@ function withAuth(url) {
 async function apiFetch(url, opts = {}) {
   const headers = new Headers(opts.headers || {});
   if (authToken) headers.set("X-Ferry-Token", authToken);
+  const pathname = new URL(url, location.href).pathname;
   const res = await fetch(url, { ...opts, headers });
   if (res.status === 401) {
     showAuthRequired();
     throw new Error("pairing required");
+  }
+  if (res.ok && pathname !== "/api/info") {
+    clearAuthRequired();
   }
   return res;
 }
 async function apiJson(url, opts = {}) {
   return (await apiFetch(url, opts)).json();
 }
-function showAuthRequired() {
+function renderReminder() {
   const rem = $("#reminder");
-  rem.innerHTML = `${icon("i-warn", "ico ico-sm")}<span>On your laptop: Connect → scan QR.</span>`;
-  rem.classList.remove("hidden");
+  if (authRequired) {
+    rem.innerHTML = `${icon("i-warn", "ico ico-sm")}<span>On your laptop: Connect → scan QR.</span>`;
+    rem.classList.remove("hidden");
+  } else if (storageWarningText) {
+    rem.innerHTML = `${icon("i-warn", "ico ico-sm")}<span>${escapeHtml(storageWarningText)}</span>`;
+    rem.classList.remove("hidden");
+  } else {
+    rem.classList.add("hidden");
+    rem.innerHTML = "";
+  }
+}
+function showAuthRequired() {
+  authRequired = true;
+  renderReminder();
+}
+function clearAuthRequired() {
+  if (!authRequired) return;
+  authRequired = false;
+  renderReminder();
 }
 
-const THUMBABLE = ["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "svg"];
+const THUMBABLE = ["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp"];
 function ext(name) { return (name.split(".").pop() || "").toLowerCase(); }
 function isThumbable(name) { return THUMBABLE.includes(ext(name)); }
 function fileIconId(name) {
   const e = ext(name);
-  if (THUMBABLE.includes(e) || ["heic", "heif"].includes(e)) return "i-image";
+  if (THUMBABLE.includes(e) || ["svg", "heic", "heif"].includes(e)) return "i-image";
   if (["mp4", "mov", "mkv", "webm", "avi", "m4v"].includes(e)) return "i-video";
   if (["mp3", "wav", "flac", "ogg", "m4a", "aac"].includes(e)) return "i-audio";
   if (["zip", "rar", "7z", "tar", "gz", "bz2"].includes(e)) return "i-archive";
@@ -114,6 +190,34 @@ function fileIconId(name) {
 }
 function atBottom() { return scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight < 90; }
 function scrollDown() { scrollArea.scrollTop = scrollArea.scrollHeight; }
+function scrollToNewOrBottom(smooth = false) {
+  const sep = thread.querySelector(".new-sep");
+  if (sep) {
+    sep.scrollIntoView({ block: "start", behavior: smooth ? "smooth" : "auto" });
+    return;
+  }
+  if (smooth) scrollArea.scrollTo({ top: scrollArea.scrollHeight, behavior: "smooth" });
+  else scrollDown();
+}
+function captureScrollAnchor() {
+  const top = scrollArea.scrollTop;
+  for (const row of thread.querySelectorAll(".msg")) {
+    if (row.offsetTop + row.offsetHeight > top) {
+      return { id: row.dataset.id, offset: row.offsetTop - top, scrollTop: top };
+    }
+  }
+  return { id: null, offset: 0, scrollTop: top };
+}
+function restoreScrollAnchor(anchor) {
+  if (anchor && anchor.id) {
+    const row = thread.querySelector(`.msg[data-id="${anchor.id}"]`);
+    if (row) {
+      scrollArea.scrollTop = Math.max(0, row.offsetTop - anchor.offset);
+      return;
+    }
+  }
+  scrollArea.scrollTop = anchor ? anchor.scrollTop : 0;
+}
 function latestMessageId() { return cachedMessages.length ? cachedMessages[cachedMessages.length - 1].id : 0; }
 function unreadMessages() { return cachedMessages.filter((m) => m.id > lastReadId); }
 function renderUnread() {
@@ -122,16 +226,52 @@ function renderUnread() {
   badge.classList.toggle("hidden", count === 0);
   badge.textContent = count ? `${count} new` : "";
 }
+function saveDraftNow() {
+  clearTimeout(draftTimer);
+  draftTimer = null;
+  if (input.value) localStorage.setItem(DRAFT_KEY, input.value);
+  else localStorage.removeItem(DRAFT_KEY);
+}
 function saveDraftSoon() {
   clearTimeout(draftTimer);
-  draftTimer = setTimeout(() => {
-    if (input.value) localStorage.setItem(DRAFT_KEY, input.value);
-    else localStorage.removeItem(DRAFT_KEY);
-  }, 300);
+  draftTimer = setTimeout(saveDraftNow, 300);
 }
-function clearDraft() { clearTimeout(draftTimer); localStorage.removeItem(DRAFT_KEY); }
+function clearDraft() { clearTimeout(draftTimer); draftTimer = null; localStorage.removeItem(DRAFT_KEY); }
+function showComposerError(msg) {
+  const el = $("#composerError");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.remove("hidden");
+}
+function clearComposerError() {
+  const el = $("#composerError");
+  if (!el) return;
+  el.textContent = "";
+  el.classList.add("hidden");
+}
+function resolveSentMessage(id) {
+  const numId = Number(id);
+  const timer = pendingSentIds.get(numId);
+  if (timer) {
+    clearTimeout(timer);
+    pendingSentIds.delete(numId);
+  }
+}
+function watchSentMessage(id) {
+  const numId = Number(id);
+  if (!Number.isFinite(numId)) return;
+  if (cachedMessages.some((m) => m.id === numId)) return;
+  resolveSentMessage(numId);
+  const timer = setTimeout(() => {
+    pendingSentIds.delete(numId);
+    if (!cachedMessages.some((m) => m.id === numId)) {
+      loadHistory().catch(() => {});
+    }
+  }, 1500);
+  pendingSentIds.set(numId, timer);
+}
 function markReadAtBottom() {
-  if (filterTerm) return;
+  if (filterTerm || document.visibilityState !== "visible") return;
   if (!atBottom()) return;
   const latest = latestMessageId();
   if (latest <= lastReadId) return;
@@ -167,16 +307,22 @@ function renderPins() {
     : "";
   strip.innerHTML = `<button class="pinned-toggle" type="button" aria-expanded="${pinsExpanded}">${icon("i-link", "ico ico-sm")} Pinned · ${pinnedItems.length}</button>${items}`;
 }
-async function applyPins(pins) {
-  pinnedItems = pins;
-  const pinnedById = new Map(pins.map((m) => [m.id, m.pinnedAt]));
-  cachedMessages.forEach((m) => { m.pinnedAt = pinnedById.get(m.id) || null; });
+function applyPins(pins) {
+  pinnedItems = pins || [];
+  const pinnedById = new Map(pinnedItems.map((m) => [m.id, m.pinnedAt]));
+  for (const m of cachedMessages) {
+    m.pinnedAt = pinnedById.get(m.id) || null;
+  }
   renderPins();
-  await loadHistory();
+  thread.querySelectorAll(".btn-pin").forEach((btn) => {
+    const isPinned = pinnedById.has(Number(btn.dataset.id));
+    btn.dataset.pinned = isPinned ? "true" : "false";
+    btn.textContent = isPinned ? "Unpin" : "Pin";
+  });
 }
 async function setPinned(id, pinned) {
   const result = await apiJson(`/api/messages/${id}/pin`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pinned }) });
-  await applyPins(result.pins);
+  applyPins(result.pins);
 }
 function dragFilename(m) {
   if (m.kind === "file") return m.filename;
@@ -197,7 +343,7 @@ function startExportDrag(e, m) {
 function actionsHtml(m) {
   if (isLocalhost) {
     return `
-      <button class="act btn-open" data-id="${m.id}">${icon("i-open", "ico ico-sm")} Open</button>
+      <button class="act btn-open" data-id="${m.id}">${icon("i-open", "ico ico-sm")} <span>Open</span></button>
       <button class="act btn-reveal" data-id="${m.id}" title="Show in folder">${icon("i-folder", "ico ico-sm")} Folder</button>
       ${pinActionHtml(m)}
       <a class="act icon-only dl" href="${withAuth(`/api/download/${m.id}`)}" download title="Download">${icon("i-download", "ico ico-sm")}</a>`;
@@ -205,7 +351,7 @@ function actionsHtml(m) {
   return `
     <a class="act primary dl" href="${withAuth(`/api/download/${m.id}`)}" download>${icon("i-download", "ico ico-sm")} Download</a>
     ${pinActionHtml(m)}
-    <button class="act btn-open" data-id="${m.id}" title="Open on laptop">${icon("i-open", "ico ico-sm")} Open on laptop</button>`;
+    <button class="act btn-open" data-id="${m.id}" title="Open on laptop">${icon("i-open", "ico ico-sm")} <span>Open on laptop</span></button>`;
 }
 function buildNode(m, prev) {
   const mine = m.senderId === device.id;
@@ -285,7 +431,13 @@ function visibleMessages() {
     (m.text || "").toLowerCase().includes(t) ||
     (m.filename || "").toLowerCase().includes(t));
 }
-function addMessage(m) {
+function addMessage(m, fromSocket = false) {
+  if (fromSocket) {
+    for (const map of pendingWsByLoad.values()) {
+      map.set(m.id, m);
+    }
+  }
+  resolveSentMessage(m.id);
   const i = cachedMessages.findIndex((x) => x.id === m.id);
   if (i >= 0) cachedMessages[i] = m; else cachedMessages.push(m);
 
@@ -301,16 +453,21 @@ function addMessage(m) {
   const emptyEl = thread.querySelector(".empty");
   if (emptyEl) emptyEl.remove();
 
+  const visible = document.visibilityState === "visible";
   const existing = thread.querySelector(`.msg[data-id="${m.id}"]`);
   if (existing) { existing.replaceWith(buildNode(m, null)); }
   else {
-    const stick = atBottom();
+    const stick = visible && atBottom();
     if (lastDayKey() !== dateKey(m.createdAt)) thread.appendChild(daySep(m.createdAt));
+    if (!filterTerm && !stick && m.id > lastReadId && !thread.querySelector(".new-sep")) {
+      thread.appendChild(newSep());
+    }
     thread.appendChild(buildNode(m, lastMsgInfo()));
     if (stick) scrollDown();
   }
   if (!filterTerm) {
-    if (atBottom()) markReadAtBottom(); else renderUnread();
+    if (visible && atBottom()) markReadAtBottom();
+    else renderUnread();
   } else {
     renderUnread();
   }
@@ -340,28 +497,95 @@ function renderThread(list) {
   renderUnread();
 }
 async function loadHistory() {
-  const msgs = await apiJson("/api/messages");
+  const seq = ++historyLoadSeq;
+  historyLoadInFlight++;
+  const arrived = new Map();
+  pendingWsByLoad.set(seq, arrived);
+  let msgs;
+  try {
+    msgs = await apiJson("/api/messages");
+  } finally {
+    pendingWsByLoad.delete(seq);
+    historyLoadInFlight--;
+  }
+  if (seq !== historyLoadSeq) return;
+  if (arrived.size) {
+    const byId = new Map(msgs.map((m) => [m.id, m]));
+    for (const [id, m] of arrived) {
+      if (!byId.has(id)) byId.set(id, m);
+    }
+    msgs = [...byId.values()].sort((a, b) => a.id - b.id);
+  }
+  const firstLoad = !hasLoadedHistory;
+  const wasAtBottom = firstLoad || atBottom();
+  const anchor = firstLoad || wasAtBottom ? null : captureScrollAnchor();
   cachedMessages = msgs;
+  for (const m of cachedMessages) resolveSentMessage(m.id);
   const latest = latestMessageId();
   if (lastReadId > latest) { lastReadId = 0; localStorage.setItem(READ_KEY, "0"); }
   if (!lastReadId && latest) { lastReadId = latest; localStorage.setItem(READ_KEY, String(latest)); }
   renderThread(visibleMessages());
-  const hasNew = !filterTerm && cachedMessages.some((m) => m.id > lastReadId);
-  if (!hasNew) scrollDown();
+  hasLoadedHistory = true;
+  historyLoaded = true;
+  if (!filterTerm) {
+    if (firstLoad || wasAtBottom) {
+      scrollToNewOrBottom(false);
+      markReadAtBottom();
+    } else {
+      restoreScrollAnchor(anchor);
+    }
+  } else {
+    restoreScrollAnchor(anchor);
+  }
 }
-async function loadPins() { pinnedItems = await apiJson("/api/pins"); renderPins(); }
+async function loadPins() {
+  pinsLoadInFlight++;
+  try {
+    const pins = await apiJson("/api/pins");
+    pinsLoaded = true;
+    applyPins(pins);
+  } finally {
+    pinsLoadInFlight--;
+  }
+}
 
 // ---- sending ----
 async function sendText() {
-  const text = input.value.trim();
+  if (sendInFlight) return;
+  const rawSent = input.value;
+  const text = rawSent.trim();
   if (!text) return;
-  await apiFetch("/api/messages", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, senderId: device.id, senderName: device.name }),
-  });
-  input.value = "";
-  clearDraft();
-  autoGrow();
+
+  sendInFlight = true;
+  clearComposerError();
+  updateSendState();
+  try {
+    const res = await apiFetch("/api/messages", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, senderId: device.id, senderName: device.name }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    let data = null;
+    try { data = await res.json(); } catch {}
+    if (input.value === rawSent) {
+      input.value = "";
+      clearDraft();
+    } else if (input.value.startsWith(rawSent)) {
+      input.value = input.value.slice(rawSent.length);
+      saveDraftNow();
+    } else {
+      saveDraftNow();
+    }
+    autoGrow();
+    if (data && data.id != null) watchSentMessage(data.id);
+  } catch (err) {
+    showComposerError(err && err.message === "pairing required"
+      ? "Pairing required. Scan QR on laptop."
+      : "Could not send message. Try again.");
+  } finally {
+    sendInFlight = false;
+    updateSendState();
+  }
 }
 async function uploadFiles(files) {
   if (!files.length) return;
@@ -370,7 +594,43 @@ async function uploadFiles(files) {
   }
   enqueueFiles(files);
 }
+function revokeUploadPreview(entry) {
+  if (entry && entry.previewUrl) {
+    URL.revokeObjectURL(entry.previewUrl);
+    entry.previewUrl = "";
+  }
+}
+function syncUploadPreviews() {
+  const keep = new Set();
+  const active = uploadQueue.find((entry) => entry.status === "uploading");
+  if (active) keep.add(active);
+  let waitingCount = 0;
+  for (const entry of uploadQueue) {
+    if (entry.status === "waiting" && waitingCount < 2) {
+      keep.add(entry);
+      waitingCount++;
+    }
+  }
+  for (const entry of uploadQueue) {
+    if (keep.has(entry)) {
+      if (!entry.previewUrl && isThumbable(entry.file.name)) {
+        entry.previewUrl = URL.createObjectURL(entry.file);
+      }
+    } else {
+      revokeUploadPreview(entry);
+    }
+  }
+}
+function updateUploadProgress(entry) {
+  const row = $("#uploadQueue").querySelector(`.upload-row[data-id="${entry.id}"]`);
+  if (!row) return;
+  const bar = row.querySelector(".upload-progress span");
+  if (bar) bar.style.setProperty("--progress", String(entry.progress / 100));
+  const pct = row.querySelector(".upload-percent");
+  if (pct) pct.textContent = `${entry.progress}%`;
+}
 function renderUploadQueue() {
+  syncUploadPreviews();
   const box = $("#uploadQueue");
   box.classList.toggle("hidden", uploadQueue.length === 0);
   box.innerHTML = uploadQueue.map((entry) => {
@@ -380,7 +640,7 @@ function renderUploadQueue() {
     const visual = entry.previewUrl
       ? `<img class="transfer-preview" src="${entry.previewUrl}" alt="" />`
       : `<span class="transfer-glyph">${icon(fileIconId(entry.file.name))}</span>`;
-    return `<div class="upload-row ${entry.status === "uploading" ? "active" : ""}">
+    return `<div class="upload-row ${entry.status === "uploading" ? "active" : ""}" data-id="${entry.id}">
       ${visual}
       <div class="transfer-copy"><strong class="upload-name">${escapeHtml(entry.file.name)}</strong>${status}${progress}</div>
       ${action}
@@ -388,21 +648,21 @@ function renderUploadQueue() {
   }).join("");
 }
 function enqueueFiles(files) {
-  const bulk = files.length > 50;
   for (const file of files) uploadQueue.push({
     id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
     file,
-    previewUrl: (!bulk && isThumbable(file.name)) ? URL.createObjectURL(file) : "",
+    previewUrl: "",
     status: "waiting", progress: 0, error: "", xhr: null,
   });
-  renderUploadQueue();
-  processUploadQueue();
+  if (uploadRunning) renderUploadQueue();
+  else processUploadQueue();
 }
 function processUploadQueue() {
   if (uploadRunning) return;
   const entry = uploadQueue.find((item) => item.status === "waiting");
   if (!entry) return;
   uploadRunning = true;
+  activeUploadEntry = entry;
   entry.status = "uploading";
   renderUploadQueue();
   const q = new URLSearchParams({ name: entry.file.name, senderId: device.id, senderName: device.name });
@@ -413,20 +673,50 @@ function processUploadQueue() {
   xhr.upload.onprogress = (event) => {
     if (!event.lengthComputable) return;
     entry.progress = Math.round((event.loaded / event.total) * 100);
-    renderUploadQueue();
+    updateUploadProgress(entry);
   };
+  let settled = false;
   const finish = (failed = "") => {
-    uploadRunning = false;
-    if (!uploadQueue.includes(entry)) { processUploadQueue(); return; }
-    if (failed) { entry.status = "failed"; entry.error = failed; entry.xhr = null; }
-    else {
-      if (entry.previewUrl) URL.revokeObjectURL(entry.previewUrl);
+    if (settled) return;
+    settled = true;
+    if (activeUploadEntry === entry) {
+      uploadRunning = false;
+      activeUploadEntry = null;
+    }
+    entry.xhr = null;
+    if (!uploadQueue.includes(entry)) {
+      revokeUploadPreview(entry);
+      processUploadQueue();
+      return;
+    }
+    if (failed) {
+      entry.status = "failed";
+      entry.error = failed;
+      revokeUploadPreview(entry);
+    } else {
+      revokeUploadPreview(entry);
       uploadQueue = uploadQueue.filter((item) => item !== entry);
     }
     renderUploadQueue();
     processUploadQueue();
   };
-  xhr.onload = () => finish(xhr.status >= 200 && xhr.status < 300 ? "" : `Upload failed (${xhr.status})`);
+  xhr.onload = () => {
+    if (xhr.status === 401) {
+      showAuthRequired();
+      finish("Pairing required");
+      return;
+    }
+    if (xhr.status >= 200 && xhr.status < 300) {
+      clearAuthRequired();
+      try {
+        const data = JSON.parse(xhr.responseText || "{}");
+        if (data && data.id != null) watchSentMessage(data.id);
+      } catch {}
+      finish("");
+    } else {
+      finish(`Upload failed (${xhr.status})`);
+    }
+  };
   xhr.onerror = () => finish("Network error");
   xhr.onabort = () => finish("Cancelled");
   xhr.send(entry.file);
@@ -434,9 +724,18 @@ function processUploadQueue() {
 function removeQueuedUpload(id) {
   const entry = uploadQueue.find((item) => item.id === id);
   if (!entry) return;
-  if (entry.status === "uploading") entry.xhr?.abort();
-  if (entry.previewUrl) URL.revokeObjectURL(entry.previewUrl);
+  const wasUploading = entry.status === "uploading";
+  const xhr = entry.xhr;
   uploadQueue = uploadQueue.filter((item) => item !== entry);
+  revokeUploadPreview(entry);
+  if (wasUploading) {
+    if (activeUploadEntry === entry) {
+      uploadRunning = false;
+      activeUploadEntry = null;
+    }
+    entry.xhr = null;
+    if (xhr) xhr.abort();
+  }
   renderUploadQueue();
   processUploadQueue();
 }
@@ -463,11 +762,10 @@ async function refreshStorage(stats) {
   fill.style.setProperty("--progress", String(pct / 100));
   fill.classList.toggle("warn", s.overLimit);
 
-  const rem = $("#reminder");
-  if (s.overLimit) {
-    rem.innerHTML = `${icon("i-warn", "ico ico-sm")}<span>${fmtBytes(s.fileBytes)} of ${fmtBytes(s.limitBytes)} used. Clean up in Settings.</span>`;
-    rem.classList.remove("hidden");
-  } else rem.classList.add("hidden");
+  storageWarningText = s.overLimit
+    ? `${fmtBytes(s.fileBytes)} of ${fmtBytes(s.limitBytes)} used. Clean up in Settings.`
+    : "";
+  renderReminder();
 }
 
 // cleanup smart control
@@ -586,12 +884,21 @@ function copyText(text, btn) {
   if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
   else fallbackCopy(text, done);
 }
-function fallbackCopy(text, done) {
+function execCopyFallback(text) {
   const ta = document.createElement("textarea");
-  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
-  document.body.appendChild(ta); ta.select();
-  try { document.execCommand("copy"); done(); } catch {}
+  ta.value = text;
+  ta.readOnly = true;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let copied = false;
+  try { copied = document.execCommand("copy") === true; } catch {}
   ta.remove();
+  return copied;
+}
+function fallbackCopy(text, done) {
+  if (execCopyFallback(text) && done) done();
 }
 function copyMessage(text, button) {
   const label = button.querySelector("span");
@@ -599,14 +906,7 @@ function copyMessage(text, button) {
     label.textContent = value;
     setTimeout(() => { label.textContent = "Copy"; }, 1400);
   };
-  const fallback = () => {
-    const ta = document.createElement("textarea");
-    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
-    document.body.appendChild(ta); ta.select();
-    const copied = document.execCommand("copy");
-    ta.remove();
-    show(copied ? "Copied" : "Copy failed");
-  };
+  const fallback = () => show(execCopyFallback(text) ? "Copied" : "Copy failed");
   if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(() => show("Copied")).catch(fallback);
   else fallback();
 }
@@ -632,8 +932,10 @@ async function refreshAuthStatus() {
   try {
     const info = await apiJson("/api/info");
     lastInfo = info;
-    status.textContent = authToken || isLocalhost ? "Paired" : "Not paired";
-    status.classList.toggle("ok", !!(authToken || isLocalhost));
+    const paired = info && info.auth ? !!info.auth.paired : !!(authToken || isLocalhost);
+    if (paired) clearAuthRequired();
+    status.textContent = paired ? "Paired" : "Not paired";
+    status.classList.toggle("ok", paired);
   } catch {
     status.textContent = "Scan the laptop QR.";
     status.classList.remove("ok");
@@ -667,14 +969,27 @@ async function rotateSharedToken() {
     return;
   }
   disarmRotate();
-  const data = await apiJson("/api/auth/rotate", { method: "POST" });
-  const newUrl = new URL(data.info.primary);
-  authToken = newUrl.searchParams.get("token") || authToken;
-  if (authToken) localStorage.setItem(AUTH_KEY, authToken);
-  lastInfo = data.info;
-  $("#authImpact").textContent = "Rotated. Scan the new QR.";
-  refreshAuthStatus();
-  connectWS();
+  rotatingAuth = true;
+  let rotated = false;
+  try {
+    const data = await apiJson("/api/auth/rotate", { method: "POST" });
+    if (data && data.info && data.info.primary) {
+      const newUrl = new URL(data.info.primary);
+      authToken = newUrl.searchParams.get("token") || authToken;
+      if (authToken) localStorage.setItem(AUTH_KEY, authToken);
+      lastInfo = data.info;
+    }
+    rotated = true;
+    clearAuthRequired();
+    $("#authImpact").textContent = "Rotated. Scan the new QR.";
+    refreshAuthStatus();
+    reconnectWS();
+  } finally {
+    rotatingAuth = false;
+    if (!rotated && !currentWs && document.visibilityState === "visible") {
+      connectWS();
+    }
+  }
 }
 
 // ---- theme (light / dark / system) ----
@@ -711,7 +1026,7 @@ function renderPresence(list) {
   dot.textContent = others.length === 1 ? `● ${others[0].name}` :
     others.length > 1 ? `● ${others.length} attached` : "";
 }
-let wsFirstConnect = true;
+let hasConnectedOnce = false;
 
 function reconnectDelay() {
   const base = authToken ? 1000 : 5000;
@@ -720,34 +1035,52 @@ function reconnectDelay() {
   return Math.random() * ceiling;   // full jitter
 }
 
-function ensureConnected() {
+function clearReconnectTimer() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function ensureConnected(forceSync = false) {
   if (document.visibilityState !== "visible") return;
   const awayMs = hiddenSince ? Date.now() - hiddenSince : 0;
   hiddenSince = 0;
 
   const state = currentWs ? currentWs.readyState : WebSocket.CLOSED;
   if (state === WebSocket.OPEN) {
-    if (awayMs > 60000) {
+    if (forceSync || awayMs > 5000 || !historyLoaded) {
       loadHistory().catch(() => {});
       loadPins().catch(() => {});
+    } else {
+      markReadAtBottom();
     }
     return;
   }
   if (state === WebSocket.CONNECTING) return;
 
   setConn(false);
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
+  clearReconnectTimer();
   connectWS();
 }
 
-function connectWS() {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
+function reconnectWS() {
+  clearReconnectTimer();
+  const prev = currentWs;
+  currentWs = null;
+  if (prev) {
+    try { prev.close(); } catch {}
   }
+  reconnectAttempts = 0;
+  setConn(false);
+  if (document.visibilityState === "visible") {
+    connectWS();
+  }
+}
+
+function connectWS() {
+  clearReconnectTimer();
+  if (document.visibilityState === "hidden") return;
   if (currentWs && (currentWs.readyState === WebSocket.CONNECTING || currentWs.readyState === WebSocket.OPEN)) {
     return;
   }
@@ -760,47 +1093,57 @@ function connectWS() {
   const ws = new WebSocket(`${proto}://${location.host}/ws?${params}`);
   currentWs = ws;
   ws.onopen = () => {
+    if (ws !== currentWs) return;
     reconnectAttempts = 0;
     setConn(true);
     // A fresh socket may have missed broadcasts while we were away
-    // (background tab, Doze, WiFi roam): catch up instead of staying stale.
-    if (!wsFirstConnect) {
+    // (background tab, Doze, WiFi roam) or after a failed first load.
+    if (hasConnectedOnce || (!historyLoaded && historyLoadInFlight === 0)) {
       loadHistory().catch(() => {});
+    }
+    if (hasConnectedOnce || (!pinsLoaded && pinsLoadInFlight === 0)) {
       loadPins().catch(() => {});
     }
-    wsFirstConnect = false;
+    hasConnectedOnce = true;
   };
   ws.onmessage = (ev) => {
+    if (ws !== currentWs) return;
     if (typeof ev.data !== "string" || !ev.data) return;
     let data;
     try { data = JSON.parse(ev.data); } catch { return; }
-    if (data.type === "message") addMessage(data.message);
+    if (data.type === "message") addMessage(data.message, true);
     else if (data.type === "pins") applyPins(data.pins);
     else if (data.type === "storage") refreshStorage(data.storage);
-    else if (data.type === "cleanup") loadHistory();
+    else if (data.type === "cleanup") loadHistory().catch(() => {});
     else if (data.type === "presence") renderPresence(data.presence || []);
-    else if (data.type === "auth") showAuthRequired();
+    else if (data.type === "auth") {
+      if (!rotatingAuth) showAuthRequired();
+    }
   };
   ws.onclose = () => {
     if (ws !== currentWs) return;
+    currentWs = null;
     setConn(false);
+    if (rotatingAuth) return;
     reconnectAttempts++;
-    reconnectTimer = setTimeout(connectWS, reconnectDelay());
+    if (document.visibilityState === "visible") {
+      reconnectTimer = setTimeout(connectWS, reconnectDelay());
+    }
   };
 }
 
 // ---- input UX ----
 function updateSendState() {
-  const hasText = !!input.value.trim();
-  sendBtn.disabled = !hasText;
-  sendBtn.setAttribute("aria-disabled", String(!hasText));
+  const canSend = !sendInFlight && !!input.value.trim();
+  sendBtn.disabled = !canSend;
+  sendBtn.setAttribute("aria-disabled", String(!canSend));
 }
 function autoGrow() {
   input.style.height = "auto";
   input.style.height = Math.min(input.scrollHeight, 120) + "px";
   updateSendState();
 }
-input.addEventListener("input", () => { autoGrow(); saveDraftSoon(); updateSendState(); });
+input.addEventListener("input", () => { clearComposerError(); autoGrow(); saveDraftSoon(); updateSendState(); });
 input.addEventListener("keydown", (e) => {
   if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
   // Phone keyboards can emit Enter when confirming a paste. Keep the pasted text editable;
@@ -897,6 +1240,10 @@ document.addEventListener("click", (e) => {
   }
 });
 scrollArea.addEventListener("scroll", markReadAtBottom);
+$("#unreadCount").addEventListener("click", () => {
+  scrollToNewOrBottom(true);
+  if (atBottom()) markReadAtBottom();
+});
 $("#uploadQueue").addEventListener("click", (e) => {
   const retry = e.target.closest(".queue-retry");
   const remove = e.target.closest(".queue-remove");
@@ -907,10 +1254,41 @@ $("#uploadQueue").addEventListener("click", (e) => {
 // device rename (from settings)
 function commitDeviceName() {
   const v = $("#deviceNameInput").value.trim().slice(0, 40);
-  if (v && v !== device.name) { device.name = v; saveDevice(); setConn($("#connDot").classList.contains("on")); }
+  if (v && v !== device.name) {
+    device.name = v;
+    saveDevice();
+    reconnectWS();
+  }
 }
 $("#deviceNameInput").addEventListener("change", commitDeviceName);
 $("#deviceNameInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { commitDeviceName(); e.target.blur(); } });
+
+async function openOnLaptop(button) {
+  if (button.disabled) return;
+  const label = button.querySelector("span");
+  const defaultLabel = isLocalhost ? "Open" : "Open on laptop";
+  const show = (text, cls) => {
+    clearTimeout(button._feedbackTimer);
+    button.classList.remove("done", "err");
+    if (cls) button.classList.add(cls);
+    if (label) label.textContent = text;
+    button._feedbackTimer = setTimeout(() => {
+      button.classList.remove("done", "err");
+      if (label) label.textContent = defaultLabel;
+    }, 2000);
+  };
+  button.disabled = true;
+  if (label) label.textContent = "Opening...";
+  try {
+    const res = await apiFetch(`/api/open/${button.dataset.id}`, { method: "POST" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    show(isLocalhost ? "Opened" : "Opened on laptop", "done");
+  } catch (err) {
+    show(err && err.message === "pairing required" ? "Pair required" : "Open failed", "err");
+  } finally {
+    button.disabled = false;
+  }
+}
 
 // thread click delegation (OS actions + lightbox)
 thread.addEventListener("click", (e) => {
@@ -919,7 +1297,7 @@ thread.addEventListener("click", (e) => {
   const thumb = e.target.closest(".thumb-wrap");
   const pin = e.target.closest(".btn-pin");
   const copy = e.target.closest(".btn-copy");
-  if (open) { e.preventDefault(); apiFetch(`/api/open/${open.dataset.id}`, { method: "POST" }).catch(() => {}); }
+  if (open) { e.preventDefault(); openOnLaptop(open); }
   else if (reveal) { e.preventDefault(); apiFetch(`/api/reveal/${reveal.dataset.id}`, { method: "POST" }).catch(() => {}); }
   else if (copy) { e.preventDefault(); const message = cachedMessages.find((m) => m.id === Number(copy.dataset.id)); if (message) copyMessage(message.text || "", copy); }
   else if (pin) { e.preventDefault(); setPinned(pin.dataset.id, pin.dataset.pinned !== "true").catch(() => {}); }
@@ -944,10 +1322,21 @@ $("#pinnedStrip").addEventListener("click", (e) => {
 function openLightbox(src, alt) {
   const lb = document.createElement("div");
   lb.id = "lightbox";
-  lb.innerHTML = `<button class="lb-close" aria-label="Close">${icon("i-close")}</button><img src="${src}" alt="${alt || ""}" />`;
-  const close = () => lb.remove();
+  const closeBtn = document.createElement("button");
+  closeBtn.className = "lb-close";
+  closeBtn.setAttribute("aria-label", "Close");
+  closeBtn.innerHTML = icon("i-close");
+  const img = document.createElement("img");
+  img.src = src;
+  img.alt = alt || "";
+  lb.append(closeBtn, img);
+  const esc = (e) => { if (e.key === "Escape") close(); };
+  const close = () => {
+    document.removeEventListener("keydown", esc);
+    lb.remove();
+  };
   lb.addEventListener("click", (e) => { if (e.target === lb || e.target.closest(".lb-close")) close(); });
-  document.addEventListener("keydown", function esc(e) { if (e.key === "Escape") { close(); document.removeEventListener("keydown", esc); } });
+  document.addEventListener("keydown", esc);
   document.body.appendChild(lb);
 }
 
@@ -1074,11 +1463,19 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
     hiddenSince = Date.now();
+    clearReconnectTimer();
+    saveDraftNow();
     return;
   }
   ensureConnected();
 });
-window.addEventListener("pageshow", ensureConnected);
+window.addEventListener("online", () => {
+  if (document.visibilityState !== "visible") return;
+  reconnectAttempts = 0;
+  ensureConnected(true);
+});
+window.addEventListener("pagehide", saveDraftNow);
+window.addEventListener("pageshow", () => ensureConnected());
 wireCleanup();
 
 // ---- boot ----
