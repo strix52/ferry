@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.IO;
 using System.Windows.Forms;
 
 namespace Ferry;
@@ -12,6 +13,7 @@ namespace Ferry;
 internal sealed class TrayIcon : IDisposable
 {
     private readonly NotifyIcon? _icon;
+    private Icon? _mark;
     private bool _disposed;
 
     public bool Ok => _icon is not null;
@@ -29,15 +31,14 @@ internal sealed class TrayIcon : IDisposable
 
             _icon = new NotifyIcon
             {
-                // The exe's own icon, so the tray, the taskbar and Explorer all
-                // show the same mark without shipping a second copy of it.
-                Icon = LoadIcon(),
+                Icon = _mark = LoadIcon(),
                 Text = tooltip,
                 ContextMenuStrip = menu,
                 Visible = true,
             };
             menu.Renderer = new FerryMenuRenderer();
             _icon.DoubleClick += (_, _) => onShow();
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnPreferenceChanged;
         }
         catch (Exception ex)
         {
@@ -48,8 +49,34 @@ internal sealed class TrayIcon : IDisposable
         }
     }
 
+    // The taskbar has its own light or dark setting, apart from the one for
+    // apps, so the mark follows that and not Ferry's theme.
+    private static bool TaskbarIsLight()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            return key?.GetValue("SystemUsesLightTheme") is 1;
+        }
+        catch (Exception) { return false; }
+    }
+
+    private void OnPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+    {
+        if (_icon is null || _disposed || e.Category != Microsoft.Win32.UserPreferenceCategory.General) return;
+        var previous = _mark;
+        _icon.Icon = _mark = LoadIcon();
+        previous?.Dispose();
+    }
+
+    internal static Stream? OpenMark(bool lightTaskbar) =>
+        typeof(TrayIcon).Assembly.GetManifestResourceStream(lightTaskbar ? "tray-light.ico" : "tray-dark.ico");
+
     private static Icon LoadIcon()
     {
+        using var mark = OpenMark(TaskbarIsLight());
+        if (mark is not null) return new Icon(mark, SystemInformation.SmallIconSize);
         var path = Environment.ProcessPath;
         if (path is not null && Icon.ExtractAssociatedIcon(path) is { } icon) return icon;
         return SystemIcons.Application;
@@ -115,8 +142,10 @@ internal sealed class TrayIcon : IDisposable
         // until the user waves the mouse over it.
         if (_icon is not null)
         {
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnPreferenceChanged;
             _icon.Visible = false;
             _icon.Dispose();
+            _mark?.Dispose();
         }
     }
 }

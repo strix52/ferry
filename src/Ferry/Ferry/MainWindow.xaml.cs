@@ -185,6 +185,13 @@ public partial class MainWindow : Window, IHostActions
                 var settings = _pendingSettingsOnShow;
                 _pendingFocusOnShow = false;
                 _pendingSettingsOnShow = false;
+                // A missing runtime is checked again on each show; the panel
+                // comes back if it is still missing.
+                if (_currentFailure == WebHostFailure.RuntimeMissing && WebHost.IsRuntimeAvailable())
+                {
+                    _currentFailure = null;
+                    FallbackPanel.Visibility = Visibility.Collapsed;
+                }
                 _ = _webHost.OnWindowShownAsync(sendFocus: focus, openSettings: settings);
             }
             else
@@ -556,8 +563,9 @@ public partial class MainWindow : Window, IHostActions
 
     public async Task RenameDeviceAsync(string name)
     {
-        _device = new DeviceIdentity(_device.Id, name);
-        _device.Save(_devicePath);
+        var renamed = new DeviceIdentity(_device.Id, name);
+        renamed.Save(_devicePath);
+        _device = renamed;
         _client.SenderName = name;
         await _webHost.RefreshInitScriptAsync();
         RestartWatchLoop();
@@ -789,7 +797,7 @@ public partial class MainWindow : Window, IHostActions
                     }
                     else
                     {
-                        Summon();
+                        ShowAndActivate();
                     }
                 });
             };

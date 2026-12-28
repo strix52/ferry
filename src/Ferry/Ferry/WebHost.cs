@@ -50,6 +50,9 @@ internal sealed record WebHostConfig
 // one-shot crash recovery.
 internal sealed class WebHost : IDisposable
 {
+    // A second crash inside this window shows the reload panel instead of
+    // looping. Ferry runs for weeks, so an old crash must not count.
+    private static readonly TimeSpan CrashWindow = TimeSpan.FromMinutes(10);
     private const string ServerFailedHost = "ferry.invalid";
     private static readonly string ServerFailedUrl = $"{HostBridge.ServerFailedOrigin}/index.html";
 
@@ -75,7 +78,8 @@ internal sealed class WebHost : IDisposable
     private bool _isBusy;
     private bool _pageReady;
     private bool _disposed;
-    private int _crashRecoveries;
+    private DateTimeOffset? _lastCrash;
+    private WebHostFailure? _failure;
     private int _generation;
     private DateTimeOffset? _hiddenSince;
     private uint? _lastBrowserProcessId;
@@ -176,7 +180,12 @@ internal sealed class WebHost : IDisposable
         _suspendTimer.Stop();
         _disposeTimer.Stop();
 
-        if (State == WebHostState.Failed) return;
+        if (State == WebHostState.Failed)
+        {
+            // The runtime may have been installed since the panel appeared.
+            if (_failure != WebHostFailure.RuntimeMissing || !IsRuntimeAvailable()) return;
+            SetState(WebHostState.None);
+        }
 
         if (State == WebHostState.None)
         {
@@ -271,7 +280,7 @@ internal sealed class WebHost : IDisposable
     public async Task ReloadAfterCrashAsync()
     {
         if (_disposed) return;
-        _crashRecoveries = 0;
+        _lastCrash = null;
         DisposeWebViewInternal(resetState: true);
         if (_windowVisible)
             await CreateAsync();
@@ -341,8 +350,7 @@ internal sealed class WebHost : IDisposable
         if (!IsRuntimeAvailable())
         {
             _log("webview2 runtime not found");
-            SetState(WebHostState.Failed);
-            _onFailure(WebHostFailure.RuntimeMissing);
+            Fail(WebHostFailure.RuntimeMissing);
             return;
         }
 
@@ -415,8 +423,7 @@ internal sealed class WebHost : IDisposable
         {
             _log("webview2 runtime missing during create");
             DisposeWebViewInternal(resetState: false);
-            SetState(WebHostState.Failed);
-            _onFailure(WebHostFailure.RuntimeMissing);
+            Fail(WebHostFailure.RuntimeMissing);
         }
         catch (Exception ex)
         {
@@ -426,8 +433,7 @@ internal sealed class WebHost : IDisposable
             else if (webView is not null)
                 CleanupControl(webView);
 
-            SetState(WebHostState.Failed);
-            _onFailure(WebHostFailure.Crashed);
+            Fail(WebHostFailure.Crashed);
         }
     }
 
@@ -475,10 +481,17 @@ internal sealed class WebHost : IDisposable
         var core = sender as CoreWebView2;
         if (_disposed || core is null || _webView?.CoreWebView2 != core) return;
 
+        var json = e.WebMessageAsJson;
+        var source = e.Source;
+        // Leave the browser's event before acting: Save As runs its own message
+        // loop, and WebView2 raises no further events while a handler is open.
+        await Dispatcher.Yield(DispatcherPriority.Normal);
+        if (_disposed || _webView?.CoreWebView2 != core) return;
+
         string? response;
         try
         {
-            response = await _bridge.HandleAsync(e.WebMessageAsJson, e.Source);
+            response = await _bridge.HandleAsync(json, source);
         }
         catch (Exception ex)
         {
@@ -508,19 +521,37 @@ internal sealed class WebHost : IDisposable
             return;
         }
 
-        _log($"webview process failed: {e.ProcessFailedKind} (recoveries={_crashRecoveries})");
+        _log($"webview process failed: {e.ProcessFailedKind}");
+        // Dispose outside the control's own event.
+        var failed = _webView;
+        _ = _container.Dispatcher.BeginInvoke(() =>
+        {
+            if (!_disposed && failed is not null && _webView == failed) RecoverFromCrash();
+        });
+    }
+
+    private void RecoverFromCrash()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var repeated = _lastCrash is { } last && now - last < CrashWindow;
+        _lastCrash = now;
         DisposeWebViewInternal(resetState: true);
 
-        if (_crashRecoveries == 0)
+        if (!_windowVisible) return; // the next show builds a fresh one
+        if (!repeated)
         {
-            _crashRecoveries = 1;
-            if (_windowVisible)
-                _ = CreateAsync();
+            _ = CreateAsync();
             return;
         }
 
+        Fail(WebHostFailure.Crashed);
+    }
+
+    private void Fail(WebHostFailure failure)
+    {
+        _failure = failure;
         SetState(WebHostState.Failed);
-        _onFailure(WebHostFailure.Crashed);
+        _onFailure(failure);
     }
 
     private void ScheduleIdleTimers()

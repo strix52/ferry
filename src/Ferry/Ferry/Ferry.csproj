@@ -42,6 +42,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Assets\tray-dark.ico" LogicalName="tray-dark.ico" />
+    <EmbeddedResource Include="Assets\tray-light.ico" LogicalName="tray-light.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="Ferry.Tests" />
   </ItemGroup>
 
