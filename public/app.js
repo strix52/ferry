@@ -54,16 +54,21 @@ let filterDebounceTimer = null;
 let savedScrollTop = 0;
 let isFiltering = false;
 let hasLoadedHistory = false;
-let historyLoaded = false;
 let pinsLoaded = false;
+// A sync is stale while its newest request has not been applied.
 let historyLoadSeq = 0;
-let historyLoadInFlight = 0;
-let pinsLoadInFlight = 0;
+let historyAppliedSeq = 0;
+let historyRenderKey = "";
+let pinsLoadSeq = 0;
+let pinsAppliedSeq = 0;
+let syncRetryTimer = null;
+let syncRetries = 0;
 const pendingWsByLoad = new Map();
 let authRequired = false;
 let storageWarningText = "";
 let rotatingAuth = false;
 let sendInFlight = false;
+let sentPrefix = null;   // the sent text, while the composer still starts with it untouched
 const pendingSentIds = new Map();
 
 // ---- helpers ----
@@ -236,7 +241,6 @@ function saveDraftSoon() {
   clearTimeout(draftTimer);
   draftTimer = setTimeout(saveDraftNow, 300);
 }
-function clearDraft() { clearTimeout(draftTimer); draftTimer = null; localStorage.removeItem(DRAFT_KEY); }
 function showComposerError(msg) {
   const el = $("#composerError");
   if (!el) return;
@@ -308,6 +312,9 @@ function renderPins() {
   strip.innerHTML = `<button class="pinned-toggle" type="button" aria-expanded="${pinsExpanded}">${icon("i-link", "ico ico-sm")} Pinned · ${pinnedItems.length}</button>${items}`;
 }
 function applyPins(pins) {
+  // Any list applied now is newer than a pins request still in flight.
+  pinsAppliedSeq = pinsLoadSeq;
+  pinsLoaded = true;
   pinnedItems = pins || [];
   const pinnedById = new Map(pinnedItems.map((m) => [m.id, m.pinnedAt]));
   for (const m of cachedMessages) {
@@ -496,19 +503,36 @@ function renderThread(list) {
   }
   renderUnread();
 }
+function historyStale() { return historyAppliedSeq < historyLoadSeq; }
+function pinsStale() { return pinsAppliedSeq < pinsLoadSeq; }
+function scheduleSyncRetry(err) {
+  if (syncRetryTimer || (err && err.message === "pairing required")) return;
+  const delay = Math.min(30000, 2000 * Math.pow(2, syncRetries++));
+  syncRetryTimer = setTimeout(() => {
+    syncRetryTimer = null;
+    // Without a visible page and an open socket, the next connect syncs instead.
+    if (document.visibilityState !== "visible") return;
+    if (!currentWs || currentWs.readyState !== WebSocket.OPEN) return;
+    if (historyStale()) loadHistory().catch(() => {});
+    if (pinsStale()) loadPins().catch(() => {});
+  }, delay);
+}
 async function loadHistory() {
   const seq = ++historyLoadSeq;
-  historyLoadInFlight++;
   const arrived = new Map();
   pendingWsByLoad.set(seq, arrived);
   let msgs;
   try {
     msgs = await apiJson("/api/messages");
+  } catch (err) {
+    scheduleSyncRetry(err);
+    throw err;
   } finally {
     pendingWsByLoad.delete(seq);
-    historyLoadInFlight--;
   }
-  if (seq !== historyLoadSeq) return;
+  if (seq < historyAppliedSeq) return;
+  historyAppliedSeq = seq;
+  if (!historyStale()) syncRetries = 0;
   if (arrived.size) {
     const byId = new Map(msgs.map((m) => [m.id, m]));
     for (const [id, m] of arrived) {
@@ -516,6 +540,18 @@ async function loadHistory() {
     }
     msgs = [...byId.values()].sort((a, b) => a.id - b.id);
   }
+  if (pinsLoaded) {
+    const pinnedById = new Map(pinnedItems.map((m) => [m.id, m.pinnedAt]));
+    for (const m of msgs) m.pinnedAt = pinnedById.get(m.id) || null;
+  }
+  // Links carry the token and day labels depend on today, so either forces a redraw.
+  const renderKey = `${authToken}|${dateKey(Date.now())}`;
+  if (hasLoadedHistory && renderKey === historyRenderKey &&
+      JSON.stringify(msgs) === JSON.stringify(cachedMessages)) {
+    markReadAtBottom();
+    return;
+  }
+  historyRenderKey = renderKey;
   const firstLoad = !hasLoadedHistory;
   const wasAtBottom = firstLoad || atBottom();
   const anchor = firstLoad || wasAtBottom ? null : captureScrollAnchor();
@@ -526,7 +562,6 @@ async function loadHistory() {
   if (!lastReadId && latest) { lastReadId = latest; localStorage.setItem(READ_KEY, String(latest)); }
   renderThread(visibleMessages());
   hasLoadedHistory = true;
-  historyLoaded = true;
   if (!filterTerm) {
     if (firstLoad || wasAtBottom) {
       scrollToNewOrBottom(false);
@@ -539,14 +574,19 @@ async function loadHistory() {
   }
 }
 async function loadPins() {
-  pinsLoadInFlight++;
+  const seq = ++pinsLoadSeq;
+  let pins;
   try {
-    const pins = await apiJson("/api/pins");
-    pinsLoaded = true;
-    applyPins(pins);
-  } finally {
-    pinsLoadInFlight--;
+    pins = await apiJson("/api/pins");
+  } catch (err) {
+    if (pinsStale()) scheduleSyncRetry(err);
+    throw err;
   }
+  if (seq <= pinsAppliedSeq) return;
+  const newest = pinsLoadSeq;
+  applyPins(pins);
+  // An older response does not settle a newer request.
+  if (seq < newest) pinsAppliedSeq = seq;
 }
 
 // ---- sending ----
@@ -557,6 +597,7 @@ async function sendText() {
   if (!text) return;
 
   sendInFlight = true;
+  sentPrefix = rawSent;
   clearComposerError();
   updateSendState();
   try {
@@ -567,15 +608,9 @@ async function sendText() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     let data = null;
     try { data = await res.json(); } catch {}
-    if (input.value === rawSent) {
-      input.value = "";
-      clearDraft();
-    } else if (input.value.startsWith(rawSent)) {
-      input.value = input.value.slice(rawSent.length);
-      saveDraftNow();
-    } else {
-      saveDraftNow();
-    }
+    // Remove only what was sent. If the sent part was edited, the whole text is a new draft.
+    if (sentPrefix !== null) input.value = input.value.slice(sentPrefix.length);
+    saveDraftNow();
     autoGrow();
     if (data && data.id != null) watchSentMessage(data.id);
   } catch (err) {
@@ -584,6 +619,7 @@ async function sendText() {
       : "Could not send message. Try again.");
   } finally {
     sendInFlight = false;
+    sentPrefix = null;
     updateSendState();
   }
 }
@@ -983,6 +1019,7 @@ async function rotateSharedToken() {
     clearAuthRequired();
     $("#authImpact").textContent = "Rotated. Scan the new QR.";
     refreshAuthStatus();
+    rotatingAuth = false;
     reconnectWS();
   } finally {
     rotatingAuth = false;
@@ -1026,7 +1063,6 @@ function renderPresence(list) {
   dot.textContent = others.length === 1 ? `● ${others[0].name}` :
     others.length > 1 ? `● ${others.length} attached` : "";
 }
-let hasConnectedOnce = false;
 
 function reconnectDelay() {
   const base = authToken ? 1000 : 5000;
@@ -1049,7 +1085,7 @@ function ensureConnected(forceSync = false) {
 
   const state = currentWs ? currentWs.readyState : WebSocket.CLOSED;
   if (state === WebSocket.OPEN) {
-    if (forceSync || awayMs > 5000 || !historyLoaded) {
+    if (forceSync || awayMs > 5000 || historyStale() || pinsStale()) {
       loadHistory().catch(() => {});
       loadPins().catch(() => {});
     } else {
@@ -1080,7 +1116,8 @@ function reconnectWS() {
 
 function connectWS() {
   clearReconnectTimer();
-  if (document.visibilityState === "hidden") return;
+  // During rotation the old token is about to die; rotateSharedToken reconnects.
+  if (rotatingAuth || document.visibilityState === "hidden") return;
   if (currentWs && (currentWs.readyState === WebSocket.CONNECTING || currentWs.readyState === WebSocket.OPEN)) {
     return;
   }
@@ -1096,15 +1133,10 @@ function connectWS() {
     if (ws !== currentWs) return;
     reconnectAttempts = 0;
     setConn(true);
-    // A fresh socket may have missed broadcasts while we were away
-    // (background tab, Doze, WiFi roam) or after a failed first load.
-    if (hasConnectedOnce || (!historyLoaded && historyLoadInFlight === 0)) {
-      loadHistory().catch(() => {});
-    }
-    if (hasConnectedOnce || (!pinsLoaded && pinsLoadInFlight === 0)) {
-      loadPins().catch(() => {});
-    }
-    hasConnectedOnce = true;
+    // Broadcasts sent before this socket opened are lost, including between
+    // the first page load's request and this moment. Always catch up.
+    loadHistory().catch(() => {});
+    loadPins().catch(() => {});
   };
   ws.onmessage = (ev) => {
     if (ws !== currentWs) return;
@@ -1143,7 +1175,15 @@ function autoGrow() {
   input.style.height = Math.min(input.scrollHeight, 120) + "px";
   updateSendState();
 }
-input.addEventListener("input", () => { clearComposerError(); autoGrow(); saveDraftSoon(); updateSendState(); });
+input.addEventListener("beforeinput", () => {
+  if (sentPrefix !== null && input.selectionStart < sentPrefix.length) sentPrefix = null;
+});
+input.addEventListener("input", () => {
+  if (sentPrefix !== null && !input.value.startsWith(sentPrefix)) sentPrefix = null;
+  clearComposerError();
+  autoGrow();
+  saveDraftSoon();
+});
 input.addEventListener("keydown", (e) => {
   if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
   // Phone keyboards can emit Enter when confirming a paste. Keep the pasted text editable;

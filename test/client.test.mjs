@@ -100,3 +100,134 @@ test("index.html markup invariants for phone fixes", () => {
   const composerPos = indexHtml.indexOf('id="composer"');
   assert.ok(mainEnd > 0 && queuePos > mainEnd && queuePos < composerPos, "uploadQueue should sit between </main> and #composer");
 });
+
+// Runs the sync and send code from app.js with responses the test releases by hand.
+function loadSync() {
+  const cut = (from, to) => {
+    const a = appSource.indexOf(from), b = appSource.indexOf(to);
+    assert.ok(a >= 0 && b > a, `could not locate ${from} in public/app.js`);
+    return appSource.slice(a, b);
+  };
+  const requests = [];
+  const timers = [];
+  const listeners = {};
+  const request = (url) => new Promise((resolve, reject) => requests.push({ url, resolve, reject }));
+  const noop = () => {};
+  const ctx = {
+    requests, timers, listeners,
+    apiJson: request, apiFetch: request,
+    document: { visibilityState: "visible" }, WebSocket: { OPEN: 1 },
+    currentWs: { readyState: 1 },
+    setTimeout: (fn) => timers.push(fn), clearTimeout: noop,
+    localStorage: { setItem: noop, removeItem: noop },
+    READ_KEY: "r", authToken: "", dateKey: () => "today", device: { id: "d", name: "n" },
+    cachedMessages: [], pinnedItems: [], pinsLoaded: false, hasLoadedHistory: false,
+    historyLoadSeq: 0, historyAppliedSeq: 0, historyRenderKey: "", pinsLoadSeq: 0, pinsAppliedSeq: 0,
+    syncRetryTimer: null, syncRetries: 0, pendingWsByLoad: new Map(),
+    lastReadId: 1, filterTerm: "", renders: 0,
+    sendInFlight: false, sentPrefix: null, rotatingAuth: false,
+    input: { value: "", selectionStart: 0, addEventListener: (type, fn) => { listeners[type] ??= fn; } },
+    thread: { querySelectorAll: () => [] },
+    renderPins: noop, resolveSentMessage: noop, visibleMessages: () => [],
+    atBottom: () => true, scrollToNewOrBottom: noop, markReadAtBottom: noop,
+    captureScrollAnchor: noop, restoreScrollAnchor: noop,
+    clearComposerError: noop, showComposerError: noop, updateSendState: noop,
+    saveDraftNow: noop, saveDraftSoon: noop, autoGrow: noop, watchSentMessage: noop,
+  };
+  ctx.latestMessageId = () => ctx.cachedMessages.at(-1)?.id ?? 0;
+  ctx.renderThread = () => { ctx.renders++; };
+  vm.runInNewContext(
+    cut("function applyPins(", "async function setPinned(") +
+    cut("function historyStale(", "async function uploadFiles(") +
+    cut('input.addEventListener("beforeinput"', 'input.addEventListener("keydown"'), ctx);
+  return ctx;
+}
+const ids = (list) => Array.from(list, (m) => m.id);
+const row = (id) => ({ id, pinnedAt: null });
+
+test("an older history response is kept when the newer request fails, then retried", async () => {
+  const app = loadSync();
+  const a = app.loadHistory();
+  const b = app.loadHistory();
+  app.requests[1].reject(new Error("network"));
+  await assert.rejects(b);
+  app.requests[0].resolve([row(1)]);
+  await a;
+  assert.deepEqual(ids(app.cachedMessages), [1]);
+  assert.equal(app.timers.length, 1);
+  app.timers[0]();
+  assert.equal(app.requests.length, 3);
+  app.requests[2].resolve([row(1), row(2)]);
+  await new Promise(setImmediate);
+  assert.deepEqual(ids(app.cachedMessages), [1, 2]);
+  assert.equal(app.historyStale(), false);
+});
+
+test("an older history response never replaces a newer one", async () => {
+  const app = loadSync();
+  const a = app.loadHistory();
+  const b = app.loadHistory();
+  app.requests[1].resolve([row(1), row(2)]);
+  await b;
+  app.requests[0].resolve([row(1)]);
+  await a;
+  assert.deepEqual(ids(app.cachedMessages), [1, 2]);
+});
+
+test("unchanged history is not redrawn unless the token changed", async () => {
+  const app = loadSync();
+  for (const token of ["", "", "new"]) {
+    app.authToken = token;
+    const load = app.loadHistory();
+    app.requests.at(-1).resolve([row(1)]);
+    await load;
+  }
+  assert.equal(app.renders, 2);
+});
+
+test("a late pins response does not undo a socket update, and history keeps current pins", async () => {
+  const app = loadSync();
+  const load = app.loadPins();
+  app.applyPins([{ id: 2, pinnedAt: 5 }]);
+  app.requests[0].resolve([{ id: 1, pinnedAt: 4 }]);
+  await load;
+  assert.deepEqual(ids(app.pinnedItems), [2]);
+  const history = app.loadHistory();
+  app.requests[1].resolve([{ id: 1, pinnedAt: 4 }, row(2)]);
+  await history;
+  assert.deepEqual(Array.from(app.cachedMessages, (m) => m.pinnedAt), [null, 5]);
+});
+
+test("a failed newer pins request stays stale after an older one succeeds", async () => {
+  const app = loadSync();
+  const a = app.loadPins();
+  const b = app.loadPins();
+  app.requests[0].resolve([{ id: 1, pinnedAt: 4 }]);
+  await a;
+  app.requests[1].reject(new Error("network"));
+  await assert.rejects(b);
+  assert.equal(app.pinsStale(), true);
+  assert.equal(app.timers.length, 1);
+});
+
+async function sendWhileEditing(edit) {
+  const app = loadSync();
+  app.input.value = "Hello";
+  const sending = app.sendText();
+  edit((selectionStart, value) => {
+    app.input.selectionStart = selectionStart;
+    app.listeners.beforeinput();
+    app.input.value = value;
+    app.listeners.input();
+  });
+  app.requests[0].resolve({ ok: true, json: async () => ({ id: 1 }) });
+  await sending;
+  return app.input.value;
+}
+
+test("sending clears only the sent text and keeps a replacement whole", async () => {
+  assert.equal(await sendWhileEditing(() => {}), "");
+  assert.equal(await sendWhileEditing((type) => type(5, "Hello again")), " again");
+  assert.equal(await sendWhileEditing((type) => type(0, "Hello again")), "Hello again");
+  assert.equal(await sendWhileEditing((type) => { type(5, ""); type(0, "Hello again"); }), "Hello again");
+});
