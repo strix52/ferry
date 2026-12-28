@@ -24,6 +24,7 @@ internal static class ToastRegistration
 
     // Uses the unified Ferry.lnk shortcut created by the installer.
     private const string ShortcutName = "Ferry.lnk";
+    private const string ShowWindowArgument = "--show-window";
 
     // False when the shortcut had to be created this run. Windows caches the
     // shell's view of the Start Menu, and a toast fired seconds after the
@@ -56,13 +57,15 @@ internal static class ToastRegistration
 
         try
         {
-            if (PointsAt(shortcut, exe))
-            {
-                Ready = true;
-                return;
-            }
+            var state = Check(shortcut, exe);
+            Ready = state != ShortcutState.NeedsRegistration;
+            if (state == ShortcutState.Good) return;
 
             Write(shortcut, exe);
+            // Without this the shell can keep serving a stale Start-Menu listing,
+            // which delays the shortcut being honoured by more than a relaunch.
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, IntPtr.Zero, IntPtr.Zero);
+            if (Ready) return;
             App.Log($"aumid: wrote {ShortcutName}; toasts available from the next launch");
         }
         catch (Exception ex)
@@ -73,9 +76,19 @@ internal static class ToastRegistration
         }
     }
 
-    private static bool PointsAt(string shortcut, string exe)
+    internal enum ShortcutState
     {
-        if (!File.Exists(shortcut)) return false;
+        Good,
+        // Toasts work, but it opens Ferry without --show-window.
+        NeedsArguments,
+        NeedsRegistration,
+    }
+
+    // A shortcut without the aumid is what the installer writes: WScript.Shell
+    // cannot set that property.
+    internal static ShortcutState Check(string shortcut, string exe)
+    {
+        if (!File.Exists(shortcut)) return ShortcutState.NeedsRegistration;
         var link = (IShellLinkW)new ShellLink();
         ((ComTypes.IPersistFile)link).Load(shortcut, 0);
         var buffer = Marshal.AllocHGlobal(MaxPath * sizeof(char));
@@ -83,7 +96,14 @@ internal static class ToastRegistration
         {
             link.GetPath(buffer, MaxPath, IntPtr.Zero, 0);
             var target = Marshal.PtrToStringUni(buffer) ?? "";
-            return string.Equals(target, exe, StringComparison.OrdinalIgnoreCase);
+            if (!string.Equals(target, exe, StringComparison.OrdinalIgnoreCase) || ReadAumid(link) != Aumid)
+                return ShortcutState.NeedsRegistration;
+
+            link.GetArguments(buffer, MaxPath);
+            var arguments = Marshal.PtrToStringUni(buffer) ?? "";
+            return arguments.Contains(ShowWindowArgument, StringComparison.OrdinalIgnoreCase)
+                ? ShortcutState.Good
+                : ShortcutState.NeedsArguments;
         }
         finally
         {
@@ -92,7 +112,15 @@ internal static class ToastRegistration
         }
     }
 
-    private static void Write(string shortcut, string exe)
+    private static string? ReadAumid(IShellLinkW link)
+    {
+        var key = AumidKey;
+        ((IPropertyStore)link).GetValue(ref key, out var value);
+        try { return value.AsString(); }
+        finally { PropVariantClear(ref value); }
+    }
+
+    internal static void Write(string shortcut, string exe)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(shortcut)!);
 
@@ -100,12 +128,12 @@ internal static class ToastRegistration
         try
         {
             link.SetPath(exe);
+            link.SetArguments(ShowWindowArgument);
             link.SetWorkingDirectory(Path.GetDirectoryName(exe)!);
             link.SetDescription("Send text and files between this PC and phone.");
 
             var store = (IPropertyStore)link;
-            var key = new PropertyKey(
-                new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), 5); // System.AppUserModel.ID
+            var key = AumidKey;
             var value = PropVariant.FromString(Aumid);
             try
             {
@@ -123,11 +151,10 @@ internal static class ToastRegistration
         {
             Marshal.ReleaseComObject(link);
         }
-
-        // Without this the shell can keep serving a stale Start-Menu listing,
-        // which delays the shortcut being honoured by more than a relaunch.
-        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, IntPtr.Zero, IntPtr.Zero);
     }
+
+    // System.AppUserModel.ID
+    private static PropertyKey AumidKey => new(new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), 5);
 
     private const int MaxPath = 260;
     private const uint SHCNE_ASSOCCHANGED = 0x08000000;
@@ -150,7 +177,7 @@ internal static class ToastRegistration
         public uint PropertyId = propertyId;
     }
 
-    // Only ever filled and cleared by COM/OLE, never read field by field; the
+    // Filled and cleared by COM/OLE, and read only as a string; the
     // two pointers give the union its native width on both 32- and 64-bit.
     [StructLayout(LayoutKind.Sequential)]
     private struct PropVariant
@@ -166,15 +193,20 @@ internal static class ToastRegistration
 
         public static PropVariant FromString(string s) => new()
         {
-            _type = 31, // VT_LPWSTR
+            _type = VT_LPWSTR,
             _value = Marshal.StringToCoTaskMemUni(s)
         };
+
+        public readonly string? AsString() =>
+            _type == VT_LPWSTR ? Marshal.PtrToStringUni(_value) : null;
+
+        private const ushort VT_LPWSTR = 31;
     }
 
     [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
     private class ShellLink { }
 
-    // Every method has to be declared even though Ferry calls four of them:
+    // Every method has to be declared even though Ferry calls only some:
     // the vtable is positional, so a missing entry would silently shift the
     // rest. The unused ones take raw pointers to keep the marshalling trivial.
     [ComImport, Guid("000214F9-0000-0000-C000-000000000046"),
