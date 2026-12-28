@@ -1532,3 +1532,47 @@ test("a video that cannot play says so above the open viewer", async () => {
   ui.say("Saved");
   assert.equal(note.parentElement.style.zIndex, "");
 });
+
+test("hover actions stay hidden when they would cover the main action", () => {
+  const env = loadEnv();
+  const cls = () => {
+    const set = new Set();
+    return {
+      add(c) { set.add(c); },
+      remove(c) { set.delete(c); },
+      toggle(c, on) { const v = on === undefined ? !set.has(c) : !!on; v ? set.add(c) : set.delete(c); return v; },
+      contains(c) { return set.has(c); },
+    };
+  };
+  const box = (left, right, top = 0) => ({ left, right, top, bottom: top + 44, width: right - left, height: 44 });
+  const rowFor = (gapRight, quickWidth, own) => {
+    const main = { getBoundingClientRect: () => box(10, 80) };
+    const more = { getBoundingClientRect: () => box(gapRight, gapRight + 44) };
+    const quick = { firstElementChild: {}, getBoundingClientRect: () => box(gapRight - quickWidth, gapRight) };
+    return {
+      classList: cls(),
+      own,
+      querySelector(s) {
+        if (s === ".quick>span") return quick;
+        if (s === ".acts>.sq[data-do=more]") return more;
+        return null;
+      },
+      querySelectorAll(s) { return s === ".acts>.act" ? [main] : []; },
+    };
+  };
+  const laptop = Object.assign(Object.create(env.ctx.Ferry.App.prototype), { dev: "L" });
+  const tight = rowFor(90, 160);
+  laptop.fitQuick(tight);
+  assert.equal(tight.classList.contains("room"), false);
+  const wide = rowFor(400, 160);
+  laptop.fitQuick(wide);
+  assert.equal(wide.classList.contains("room"), true);
+  const sent = rowFor(400, 160);
+  sent.classList.add("own");
+  laptop.fitQuick(sent);
+  assert.equal(sent.classList.contains("room"), false);
+  const phone = Object.assign(Object.create(env.ctx.Ferry.App.prototype), { dev: "P", nodes: new Map([["a", wide]]) });
+  wide.classList.add("room");
+  phone.fitRooms();
+  assert.equal(wide.classList.contains("room"), true);
+});

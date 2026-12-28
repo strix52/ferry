@@ -329,13 +329,14 @@ textarea::placeholder,input::placeholder{color:var(--on-mine-s);opacity:1}
 .phone .acts>.meta{white-space:normal;overflow-wrap:anywhere;padding:4px 10px;flex:1 1 0;min-width:110px}.phone .acts>.meta~.grow{display:none}
 .tell{flex:1 1 100%;order:9;padding:0 10px 8px;font-size:15px;font-weight:600}
 .acts:has(>.tell){max-width:100%;flex-basis:auto}
-/* hover actions take no room until they show. On one-line rows they lie over the end of the text. */
+/* Hover actions sit just left of More, over the end of the name. They take no space, so a ticket never moves. */
 .quick{display:none}
-.laptop .row:hover .quick,.laptop .row:focus-within .quick,.laptop .row:focus .quick{display:block}
-.laptop .row:not(.two) .quick{order:-1;width:0;position:relative;height:44px}
-.laptop .row:not(.two) .quick>span{position:absolute;right:0;top:0;display:flex;background:linear-gradient(90deg,#0000,var(--paper) 28px);padding-left:36px}
-.row.two .quick>span{display:flex}
-@container app (max-width:640px){.laptop .row .quick{display:none!important}}
+.laptop .quick{display:block;position:relative;flex:0 0 0px;width:0;height:0;min-width:0;min-height:0;align-self:center;overflow:visible;pointer-events:none}
+.laptop .quick>span{position:absolute;right:0;top:0;transform:translateY(-50%);height:44px;display:flex;align-items:center;flex-wrap:nowrap;background:var(--paper);padding-left:12px;opacity:0;pointer-events:none;transition:opacity 120ms linear;z-index:1}
+.laptop .row.room:hover .quick>span,.laptop .row.room:focus-within .quick>span,.laptop .quick:focus-within>span{opacity:1;pointer-events:auto}
+.laptop .quick .act{background:var(--paper)}
+.laptop .quick .act:hover,.laptop .quick .act:focus-visible{background:linear-gradient(var(--hover),var(--hover)),var(--paper)}
+.laptop .acts>.sq[data-do=more]{position:relative;z-index:2}
 .more{flex-basis:100%;display:flex;flex-wrap:wrap;border-top:2px dotted var(--on-s);margin:2px 0 4px 10px;padding-top:2px}
 .more .act{margin-left:-10px;margin-right:12px;font-weight:500}
 .more .tell{padding-left:0}

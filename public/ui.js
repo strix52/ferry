@@ -121,7 +121,7 @@ class App{
     this.scroll=$('.scroll',root);this.alt=$('.alt',root);this.ta=$('textarea',root);this.over=$('.over',root);this.bookEl=$('.book',root);
     this.list.setAttribute('aria-label',L?'Received':'Sent and received');
     this.ta.value=this.draft;
-    new ResizeObserver(()=>{this.tall.clear();const w=L&&root.clientWidth>=760;if(w!==this.wide){this.wide=w;this.barK=this.headK=null;this.render()}else{this.tight();this.jump()}}).observe(root);
+    new ResizeObserver(()=>{this.tall.clear();const w=L&&root.clientWidth>=760;if(w!==this.wide){this.wide=w;this.barK=this.headK=null;this.render()}else{this.tight();this.jump();this.fitRooms()}}).observe(root);
     const on=(t,f,o)=>root.addEventListener(t,f,o);
     on('click',e=>this.click(e));on('keydown',e=>this.key(e));on('input',e=>this.input(e));
     on('change',e=>{const t=e.target;if(t.type==='file'){const fs=[...t.files],dir=t.classList.contains('f3');this.files(fs,dir?(fs[0]?.webkitRelativePath||'').split('/')[0]:'');t.value=''}else if(t.name==='keep')this.keepFile=!t.checked});
@@ -204,13 +204,23 @@ class App{
   /* what was seen in this visit loses its bright paper when the visit ends or something newer comes */
   settle(quiet){let c=0;for(const id of this.fresh)if(!this.unseen.has(id)){this.fresh.delete(id);c=1}if(c&&!quiet)this.later()}
 
+  /* mark a row when the hover actions fit just left of More without covering a button already on the row */
+  fitQuick(n){
+    if(!n||n.classList.contains('own')){if(n)n.classList.remove('room');return}
+    const q=$('.quick>span',n),more=$('.acts>.sq[data-do=more]',n),acts=$$('.acts>.act',n);
+    if(!q||!q.firstElementChild||!more||!acts.length){n.classList.remove('room');return}
+    const mb=more.getBoundingClientRect(),need=q.getBoundingClientRect().width;
+    const same=acts.filter(a=>{const b=a.getBoundingClientRect();return b.bottom>mb.top+2&&b.top<mb.bottom-2});
+    const edge=Math.max(...(same.length?same:acts).map(a=>a.getBoundingClientRect().right));
+    n.classList.toggle('room',need>0&&mb.left-edge+0.5>=need);
+  }
+  fitRooms(){if(this.dev!=='L')return;for(const n of this.nodes.values())if(n.isConnected)this.fitQuick(n)}
   /* ----- holding still: an arrival never moves what is under the pointer, the finger or an open menu ----- */
   pointer(){
     const r=this.root;let t=0,sx=0,sy=0;
     const stop=()=>{clearTimeout(t);t=0};
     r.addEventListener('pointermove',e=>{if(e.pointerType==='mouse')this.ptr=[e.clientX,e.clientY];if(t&&Math.hypot(e.clientX-sx,e.clientY-sy)>10)stop()});
     r.addEventListener('pointerleave',()=>this.ptr=null);
-    r.addEventListener('pointerover',e=>{const n=e.target.closest?.('.list>.row:not(.own)');if(n&&n!==this.hov){this.hov=n;const a=$('.acts',n),f=a&&a.previousElementSibling;n.classList.toggle('two',!!a&&(!f||a.offsetTop>=f.offsetTop+f.offsetHeight-2))}});
     r.addEventListener('pointerdown',e=>{
       this.press=true;this.grab=e.target;this.touched=e.pointerType==='mouse'?0:performance.now();this.long=false;sx=e.clientX;sy=e.clientY;
       if(e.pointerType==='mouse')return;
@@ -304,7 +314,7 @@ class App{
     }
     this.list.hidden=!!alt;
     if(!alt||this.wide)this.rows();
-    this.tight();this.now();this.progress();this.jump();this.back();if(this.vi)this.vsync();
+    this.tight();this.now();this.progress();this.jump();this.back();if(this.vi)this.vsync();this.fitRooms();
     if(this.aim){$(this.aim,this.root)?.focus({preventScroll:true});this.aim=null}
   }
   title(){return this.sel.size?`${this.sel.size} selected`:this.mode==='settings'?'Settings':this.mode==='media'?'Photos, videos and PDFs':''}
