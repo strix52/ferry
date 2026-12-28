@@ -148,7 +148,7 @@ public sealed class FerryWebSocketHub(FerryAuth auth) : IAsyncDisposable
     {
         lock (_lock)
         {
-            return _clients.Select(client => client.Device).DistinctBy(device => device.Id).ToList();
+            return _clients.Where(client => !client.Closing).Select(client => client.Device).DistinctBy(device => device.Id).ToList();
         }
     }
 
@@ -183,6 +183,8 @@ public sealed class FerryWebSocketHub(FerryAuth auth) : IAsyncDisposable
                 {
                     Enqueue(client, new Frame(bytes, CloseAfterSend: client.UsesToken));
                 }
+                // Devices with the old token are out now, not when their sockets finish closing.
+                BroadcastPresence();
             }
             return rotated;
         }

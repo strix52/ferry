@@ -363,6 +363,8 @@ public sealed class EndpointTests : IAsyncLifetime
         phone.BeforeSend = token => releasePhoneSend.Task.WaitAsync(token);
         await _endpoints.HandleRequestAsync(rotation);
         Assert.Equal(200, rotation.Response.StatusCode);
+        // The phone's socket is still closing here, but its code is already refused.
+        Assert.DoesNotContain(_hub.GetPresenceList(), device => device.Id == "phone");
         _hub.Broadcast(new { type = "test" });
         releasePhoneSend.SetResult();
         lateUpgrade.Release.TrySetResult();
@@ -373,6 +375,7 @@ public sealed class EndpointTests : IAsyncLifetime
         Assert.Null(await phone.Frames.Reader.ReadAsync(_deadline.Token));
         await phoneSession.WaitAsync(_deadline.Token);
         Assert.Equal("rotated", (await ExpectFrame(local, "auth")).GetProperty("action").GetString());
+        await ExpectFrame(local, "presence");
         Assert.Equal("test", (await ExpectFrame(local, "test")).GetProperty("type").GetString());
 
         var pairedAgain = new TestSocket();

@@ -173,7 +173,8 @@ if (window.chrome && window.chrome.webview) {
                     EnableAutoBoot = false,
                     EnableChromeEffects = false,
                     SuspendDelay = TimeSpan.FromMilliseconds(350),
-                    DisposeDelay = TimeSpan.FromMilliseconds(900),
+                    // Long enough to see the suspended state first; suspending can take over a second.
+                    DisposeDelay = TimeSpan.FromSeconds(5),
                 };
 
                 var window = CreateOffScreenWindow(options);
@@ -284,7 +285,7 @@ if (window.chrome && window.chrome.webview) {
                     await WaitUntilAsync(() => window.WebHost.State == WebHostState.None && !window.WebHost.IsWebViewCreated);
 
                     // Wait for WebView2 browser processes to exit so disposed memory reflects reality.
-                    await WaitUntilAsync(() => MeasureMemoryMb(pidsBeforeDispose).WebViewCount == 0, timeoutMs: 8000);
+                    await WaitUntilAsync(() => MeasureMemoryMb(pidsBeforeDispose).WebViewCount == 0, timeoutMs: 25_000);
                     var memDisposed = MeasureMemoryMb(pidsBeforeDispose);
 
                     // 8. Show -> recreate from disposed.

@@ -379,6 +379,9 @@
       }
     }
 
+    const isAfterReplace = id => Number(id) > Number(lsGet(REPLACED_AT_KEY) || 0);
+    const newestId = () => S.items.flatMap(i => i.parts || [i]).reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
+
     function setOtherName(name) {
       const raw = String(name || '').trim();
       if (!raw) return;
@@ -440,6 +443,10 @@
         authToken = currentStored;
         return;
       }
+      /* the refused code is of no more use */
+      authToken = '';
+      lsRemove(AUTH_KEY);
+      S.code = '';
       S.paired = false;
       clearReconnectTimer();
       const prev = currentWs;
@@ -681,14 +688,14 @@
         let sawOther = false;
         for (let k = msgs.length - 1; k >= 0; k--) {
           if (msgs[k].senderId !== device.id) {
-            sawOther = Number(msgs[k].id) > Number(lsGet(REPLACED_AT_KEY) || 0);
+            sawOther = isAfterReplace(msgs[k].id);
             if (!otherPresent && msgs[k].senderName) setOtherName(msgs[k].senderName);
             break;
           }
         }
         if (sawOther && dev === 'L') setLaptopPaired(true);
 
-        preparedRows = msgs.map(dtoToRow);
+        preparedRows = withoutUploads(msgs).map(dtoToRow);
         return preparedRows;
       };
 
@@ -802,16 +809,18 @@
       for (const map of pendingWsByLoad.values()) map.set(id, m);
 
       if (m.senderId !== device.id) {
-        if (dev === 'L') setLaptopPaired(true);
+        if (dev === 'L' && isAfterReplace(id)) setLaptopPaired(true);
         if (m.senderName) setOtherName(m.senderName);
       }
 
       const row = dtoToRow(m);
       if (pinsLoaded) row.pinned = pinnedById.has(id) ? 1 : 0;
 
-      // If this echoes a file inside an active upload job, stash it until the job settles.
-      if (activeUpload && m.senderId === device.id && m.kind === 'file') {
-        activeUpload.wsRows.set(id, row);
+      // The echo of a file whose ticket is still on screen belongs to that ticket.
+      const job = uploadQueue.find(j => isCurrentFile(j, m) || j.sentRows.some(r => r.id === id));
+      if (job) {
+        job.wsRows.set(id, row);
+        if (job.item.x.s !== 'move' && isCurrentFile(job, m)) acceptStored(job, row);
         return;
       }
 
@@ -962,7 +971,49 @@
       if (app.open === tempId) app.open = serverId;
     }
 
+    /* the name as the server stores it */
+    const storedName = n => String(n).replace(/^.*[\\/]/, '').replace(/[\u0000-\u001f\\/:*?"<>|]/g, '_').trim() || 'file';
+
+    /* Is this server message the file the job was sending? Its answer can get lost after the file is stored. */
+    function isCurrentFile(job, m) {
+      const f = job.files[job.nextIndex];
+      return !!f && m.kind === 'file' && !m.deleted && m.senderId === device.id && Number(m.id) > job.after
+        && Number(m.size || 0) === f.size && String(m.filename || '').trim() === storedName(f.name);
+    }
+
+    /* A failed job learns that its file did arrive. */
+    function acceptStored(job, row) {
+      job.sentRows.push(row);
+      job.nextIndex++;
+      job.after = Infinity;
+      if (job.nextIndex >= job.files.length) return finishJob(job);
+      job.item.x.done = job.nextIndex;
+      job.item.x.cur = job.files[job.nextIndex].name;
+      job.item.x.p = job.files.slice(0, job.nextIndex).reduce((s, f) => s + f.size, 0) / (job.totalBytes || 1);
+      app?.changed?.();
+      app?.progress?.();
+    }
+
+    /* Files of a ticket that is still sending or has stopped stay on that ticket, not beside it. */
+    function withoutUploads(msgs) {
+      const hide = new Set();
+      for (const job of [...uploadQueue]) {
+        const m = msgs.find(m => isCurrentFile(job, m));
+        if (m && job.item.x.s !== 'move') acceptStored(job, dtoToRow(m));
+        else if (m) hide.add(String(m.id));
+        if (uploadQueue.includes(job)) for (const r of job.sentRows) hide.add(String(r.id));
+      }
+      return hide.size ? msgs.filter(m => !hide.has(String(m.id))) : msgs;
+    }
+
     function failJob(job, why) {
+      const echo = [...job.wsRows.values()].find(r => !job.sentRows.some(s => s.id === r.id));
+      if (echo && uploadQueue.includes(job)) {
+        job.sentRows.push(echo);
+        job.nextIndex++;
+        uploadNextFileInJob(job);
+        return;
+      }
       if (activeUpload === job) activeUpload = null;
       job.xhr = null;
       if (!uploadQueue.includes(job)) {
@@ -1032,6 +1083,7 @@
       }
 
       const fileEntry = job.files[job.nextIndex];
+      job.after = hasLoadedHistory ? Math.max(newestId(), ...job.sentRows.map(r => Number(r.id))) : Infinity;
       const totalBytes = job.totalBytes;
       let doneBytes = 0;
       for (let k = 0; k < job.nextIndex; k++) doneBytes += job.files[k].size;
@@ -1127,7 +1179,7 @@
 
     function processUploadQueue() {
       if (destroyed || activeUpload) return;
-      const job = uploadQueue.find(j => j.item.x && j.item.x.s === 'wait');
+      const job = uploadQueue.find(j => j.item.x && j.item.x.s === 'wait' && !j.checking);
       if (!job) {
         updateBusy();
         return;
@@ -1375,6 +1427,8 @@
           sentRows: [],
           wsRows: new Map(),
           nextIndex: 0,
+          after: Infinity,
+          checking: false,
           xhr: null,
           cancelled: false,
         };
@@ -1399,16 +1453,11 @@
           if (idx >= 0) S.items.splice(idx, 1);
           revokePreviews(job.files);
           if (xhr) { try { xhr.abort(); } catch {} }
-      // Keep any files in a multi-file batch that already reached the server, plus unrelated stashed WS rows.
-      const sentIds = new Set(job.sentRows.map(r => r.id));
-      const kept = job.sentRows.map(r => job.wsRows.get(r.id) || r);
-      for (const [id, r] of job.wsRows) {
-        if (!sentIds.has(id)) kept.push(r);
-      }
-      if (kept.length && app) {
-        for (const r of kept) app.put(r);
-      }
-      job.wsRows.clear();
+          // Files of the batch that already reached the server stay in the list.
+          const kept = new Map(job.sentRows.map(r => [r.id, r]));
+          for (const [id, r] of job.wsRows) kept.set(id, r);
+          if (app) for (const r of kept.values()) app.put(r);
+          job.wsRows.clear();
         }
         app?.changed?.();
         updateBusy();
@@ -1422,6 +1471,7 @@
         for (const job of targets) {
           let doneBytes = 0;
           for (let k = 0; k < job.nextIndex; k++) doneBytes += job.files[k].size;
+          job.checking = true;
           job.item.x.s = 'wait';
           job.item.x.why = '';
           job.item.x.p = job.totalBytes > 0 ? doneBytes / job.totalBytes : 0;
@@ -1430,6 +1480,15 @@
         app?.changed?.();
         app?.progress?.();
         updateBusy();
+        // The list shows whether the file arrived after all; only then send it again.
+        const checked = await Promise.race([
+          loadHistory().then(() => true, err => err === STALE),
+          new Promise(r => setTimeout(r, 5000, false)),
+        ]);
+        for (const job of targets) {
+          job.checking = false;
+          if (!checked && uploadQueue.includes(job)) failJob(job, 'Connection lost.');
+        }
         processUploadQueue();
       },
 
@@ -1493,8 +1552,7 @@
             }
           }
           if (dev === 'L') {
-            const newest = S.items.flatMap(i => i.parts || [i]).reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
-            lsSet(REPLACED_AT_KEY, String(newest));
+            lsSet(REPLACED_AT_KEY, String(newestId()));
             setLaptopPaired(false);
           }
           rotated = true;

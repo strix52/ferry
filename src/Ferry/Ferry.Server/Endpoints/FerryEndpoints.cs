@@ -214,11 +214,11 @@ public sealed class FerryEndpoints
                 var storedName = $"{now}_{hex}_{safeName}";
                 var destPath = Path.Combine(_db.FilesDir, storedName);
 
+                FerryMessageRecord row;
                 try
                 {
                     var created = false;
                     var committed = false;
-                    FerryMessageRecord row;
                     try
                     {
                         long bytes;
@@ -241,13 +241,15 @@ public sealed class FerryEndpoints
                     {
                         if (created && !committed) File.Delete(destPath);
                     }
-
-                    await SendJsonAsync(context, 200, new { ok = true, id = row.Id });
                 }
                 catch (Exception)
                 {
                     await SendErrorAsync(context, 500, "write failed");
+                    return;
                 }
+
+                // Outside the try: a stored file must never be reported as "write failed".
+                await SendJsonAsync(context, 200, new { ok = true, id = row.Id });
                 return;
             }
 
@@ -395,6 +397,8 @@ public sealed class FerryEndpoints
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine($"Failed to open file: {ex.Message}");
+                    await SendErrorAsync(context, 500, "open failed");
+                    return;
                 }
 
                 await SendJsonAsync(context, 200, new { ok = true });
@@ -439,6 +443,8 @@ public sealed class FerryEndpoints
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine($"Failed to reveal file: {ex.Message}");
+                    await SendErrorAsync(context, 500, "reveal failed");
+                    return;
                 }
 
                 await SendJsonAsync(context, 200, new { ok = true });

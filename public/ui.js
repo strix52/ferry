@@ -678,7 +678,8 @@ class App{
     if(this.flash[i.id]?.s==='busy')return;
     const no=this.why(v,i);if(no)return this.say(no);
     const id=i.id;this.mark(id,v,'busy');
-    try{await this.io.act(v,i,file)}catch{this.mark(id,v,'bad',6000);this.live(FAIL[v]);return}
+    let r;try{r=await this.io.act(v,i,file)}catch{this.mark(id,v,'bad',6000);this.live(FAIL[v]);return}
+    if(r==='cancelled'){delete this.flash[id];return this.render()}
     if(!this.item(id))return;
     if(i.from!==this.dev)this.punched.add(id);const was=this.fresh.has(id);this.unseen.delete(id);
     this.mark(id,v,'ok',1300);this.live(DONE[v]||'');
@@ -699,7 +700,10 @@ class App{
   }
   async pin(id){
     const i=this.item(id);if(!i)return;const no=this.why('pin',i);if(no)return this.say(no);
-    const on=!i.pinned;if(on&&this.S.items.filter(i=>i.pinned).length>=MAXPINS)return this.say('Five pins is the most. Unpin one first.');
+    const on=!i.pinned,n=ids(i).length;
+    /* the server pins files one by one and drops the oldest over the limit */
+    if(on&&n>MAXPINS)return this.say('Five pins is the most. This has '+n+' files.');
+    if(on&&this.S.items.reduce((s,i)=>s+(i.pinned?ids(i).length:0),n)>MAXPINS)return this.say('Five pins is the most. Unpin one first.');
     try{await this.io.pin(ids(i),on)}catch{return this.say(FAIL.pin)}
     this.render();if(!on)this.say('Unpinned '+short(label(i),60),id);else this.say('Pinned '+short(label(i),60));
   }
@@ -813,7 +817,7 @@ class App{
     }
   }
   async vact(v){const p=this.pics[this.vat()],b=$(`[data-do=${v}]`,this.over);if(!p||!b||b.dataset.w)return;if(v==='vsave'&&this.why('save',p.i))return this.vsync();const w=b.dataset.w=b.textContent,t={vsave:['saveas','Saving…','Saved'],vfolder:['folder','Opening…','Shown in folder'],vcopy:['copyimage','Copying…','Copied']}[v];
-    b.textContent=t[1];try{await this.io.act(t[0],p.i,p.id);b.textContent=t[2]}catch{b.textContent='Failed';this.live(FAIL.save)}setTimeout(()=>{b.textContent=w;delete b.dataset.w},1400)}
+    b.textContent=t[1];try{if(await this.io.act(t[0],p.i,p.id)==='cancelled'){b.textContent=w;delete b.dataset.w;return}b.textContent=t[2]}catch{b.textContent='Failed';this.live(FAIL.save)}setTimeout(()=>{b.textContent=w;delete b.dataset.w},1400)}
   key(e){
     const t=e.target,typing=/INPUT|TEXTAREA/.test(t.tagName)&&t.type!=='checkbox',c=e.ctrlKey||e.metaKey,row=t.closest('.row'),i=row&&this.item(row.dataset.id),k=e.key,L=this.dev==='L';
     if(t.closest('.pins li')&&((c&&k.toLowerCase()==='p')||k==='Delete')){e.preventDefault();this.pin(t.dataset.id);this.ta.focus();return}

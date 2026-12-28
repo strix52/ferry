@@ -1278,3 +1278,120 @@ test("cleanup posts the ids the user saw and reloads history", async () => {
   assert.ok(calls.some((c) => c.url === "/api/messages" && c.method === "GET"));
   host.destroy();
 });
+
+// ---- uploads whose answer got lost ----
+
+function uploadEnv() {
+  const rows = [];
+  let online = true;
+  const env = loadEnv({
+    url: "http://127.0.0.1:8787/",
+    fetchImpl: async (reqUrl) => {
+      if (!online) throw new Error("offline");
+      return { ok: true, status: 200, text: async () => reqUrl === "/api/messages" ? JSON.stringify(rows) : reqUrl === "/api/pins" ? "[]" : "{}" };
+    },
+  });
+  const { host, app } = env.createHost();
+  const file = (name, size) => ({ name, size, kind: "file", raw: new Blob(["a".repeat(size)]) });
+  const dto = (id, name, size) => ({ id, kind: "file", filename: name, size, senderId: host._internal.device.id, senderName: "Laptop", createdAt: id });
+  return { env, host, app, rows, file, dto, setOnline: (v) => { online = v; } };
+}
+
+test("retry does not send a file again when it arrived but its answer was lost", async () => {
+  const { env, host, app, rows, file, dto, setOnline } = uploadEnv();
+  host.attach(app);
+  await host._internal.loadHistory();
+  await host.back.sendFiles(file("a:b.txt", 10));
+  env.xhrs[0].failNetwork();
+  const temp = host.S.items[0].id;
+
+  // No list, no retry: sending blind could store the file twice.
+  setOnline(false);
+  await host.back.retry(temp);
+  assert.equal(host.S.items[0].x.s, "fail");
+  assert.equal(env.xhrs.length, 1);
+
+  setOnline(true);
+  rows.push(dto(5, "a_b.txt", 10));
+  await host.back.retry(temp);
+  assert.equal(env.xhrs.length, 1);
+  assert.equal(host.S.items.length, 1);
+  assert.equal(host.S.items[0].id, "5");
+  assert.equal(host.S.items[0].x, undefined);
+  host.destroy();
+});
+
+test("an older file with the same name and size does not count as the upload", async () => {
+  const { env, host, app, rows, file, dto } = uploadEnv();
+  rows.push(dto(4, "same.txt", 10));
+  host.attach(app);
+  await host._internal.loadHistory();
+  await host.back.sendFiles(file("same.txt", 10));
+  env.xhrs[0].failNetwork();
+  await host.back.retry(host.S.items.find((i) => i.x).id);
+  assert.equal(env.xhrs.length, 2);
+  host.destroy();
+});
+
+test("a batch that stopped halfway shows its sent files once after a reload, and cancel keeps them", async () => {
+  const { env, host, app, rows, file, dto } = uploadEnv();
+  host.attach(app);
+  await host._internal.loadHistory();
+  await host.back.sendFiles({ kind: "batch", name: "2 files", files: [file("one.txt", 10), file("two.txt", 20)] });
+  env.xhrs[0].succeed(200, { ok: true, id: 5 });
+  env.xhrs[1].failNetwork();
+  rows.push(dto(5, "one.txt", 10));
+  await host._internal.loadHistory();
+  assert.equal(host.S.items.length, 1);
+  assert.equal(host.S.items[0].x.s, "fail");
+  assert.equal(host.S.items[0].x.done, 1);
+  await host.back.cancel(host.S.items[0].id);
+  assert.deepEqual([...host.S.items].map((i) => i.id), ["5"]);
+  host.destroy();
+});
+
+test("a refused code is forgotten by the phone", async () => {
+  const env = loadEnv({
+    storage: { ferry_token: "old-token-12345678901234567890123" },
+    fetchImpl: async () => ({ ok: false, status: 401, text: async () => "{}" }),
+  });
+  const { host, app } = env.createHost();
+  host.attach(app);
+  await host._internal.loadHistory().catch(() => {});
+  assert.equal(host.S.paired, false);
+  assert.equal(env.store.has("ferry_token"), false);
+  assert.equal(host.S.code, "");
+  host.destroy();
+});
+
+test("pins count files, and a cancelled save does not say it saved", async () => {
+  const env = loadEnv();
+  const App = env.ctx.Ferry.App;
+  const app = (items) => {
+    const a = Object.create(App.prototype);
+    a.said = []; a.sent = [];
+    Object.assign(a, {
+      S: { items }, dev: "L", flash: {}, unseen: new Set(), fresh: new Set(), punched: new Set(),
+      item: (id) => items.find((i) => i.id === id), why: () => "", render() {}, live() {},
+      say: (t) => a.said.push(t), mark(id, v, s) { a.flash[id] = { v, s }; },
+      io: { pin: async (list) => { a.sent.push(list.length); }, act: async () => "cancelled" },
+    });
+    return a;
+  };
+  const files = (id, n, pinned) => ({ id, from: "P", kind: "set", pinned, parts: Array.from({ length: n }, (_, k) => ({ id: id + k, pinned })) });
+  let a = app([files("a", 4, 1), files("b", 2, 0)]);
+  await a.pin("b");
+  assert.deepEqual(a.sent, []);
+  assert.match(a.said[0], /Unpin one first/);
+  a = app([files("c", 6, 0)]);
+  await a.pin("c");
+  assert.match(a.said[0], /has 6 files/);
+  a = app([files("a", 3, 1), files("b", 2, 0)]);
+  await a.pin("b");
+  assert.deepEqual(a.sent, [2]);
+
+  a = app([{ id: "f", from: "P", kind: "file", name: "x.pdf" }]);
+  await a.run("saveas", "f");
+  assert.equal(a.flash.f, undefined);
+  assert.equal(a.punched.size, 0);
+});
