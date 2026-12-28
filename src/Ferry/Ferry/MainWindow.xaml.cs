@@ -1221,8 +1221,9 @@ public partial class MainWindow : Window
         await UploadAsync(dialog.FileNames);
     }
 
+    // A missing file or a folder is queued too, so it fails visibly instead of being skipped.
     private Task<TransferOutcome[]> UploadAsync(IEnumerable<string> paths) =>
-        _transfers.EnqueueAsync(paths.Where(File.Exists).Select(path => new UploadTransfer(path)));
+        _transfers.EnqueueAsync(paths.Select(path => new UploadTransfer(path)));
 
     private Task RunTransferAsync(TransferItem item, CancellationToken ct)
     {
