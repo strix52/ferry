@@ -427,6 +427,11 @@ public partial class MainWindow : Window
             Close();
             return;
         }
+        ShowAndActivate();
+    }
+
+    internal void ShowAndActivate()
+    {
         Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
