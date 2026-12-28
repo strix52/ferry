@@ -54,7 +54,7 @@ public sealed class FerryServerInstance : IAsyncDisposable
 
         var db = new FerryDatabase(config.DataDir);
         var auth = new FerryAuth(config.DataDir);
-        var hub = new FerryWebSocketHub();
+        var hub = new FerryWebSocketHub(auth);
         var endpoints = new FerryEndpoints(db, auth, hub, config);
 
         var app = builder.Build();
@@ -75,13 +75,14 @@ public sealed class FerryServerInstance : IAsyncDisposable
 
     public async Task StopAsync(CancellationToken ct = default)
     {
+        await _hub.DisposeAsync();
         await _app.StopAsync(ct);
     }
 
     public async ValueTask DisposeAsync()
     {
-        await _app.DisposeAsync();
         await _hub.DisposeAsync();
+        await _app.DisposeAsync();
         _db.Dispose();
     }
 }

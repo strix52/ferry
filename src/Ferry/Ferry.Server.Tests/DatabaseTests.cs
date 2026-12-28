@@ -96,7 +96,7 @@ public sealed class DatabaseTests : IDisposable
         using (var db = new FerryDatabase(_tempDir))
         {
             var msg = db.InsertTextMessage("sender1", "Laptop", "migration check", 1700000000100L);
-            db.SetPinnedAt(msg.Id, 1700000000200L);
+            db.SetPin(msg.Id, pinned: true, now: 1700000000200L);
 
             var pins = db.ListPins();
             Assert.Single(pins);

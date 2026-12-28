@@ -134,11 +134,13 @@ public sealed class FerryDatabase : IDisposable
     {
         lock (_lock)
         {
+            using var transaction = _connection.BeginTransaction();
             using var cmd = _connection.CreateCommand();
+            cmd.Transaction = transaction;
             cmd.CommandText = """
                 INSERT INTO messages (kind, sender_id, sender_name, text, filename, stored_name, size, created_at)
-                VALUES ('file', @senderId, @senderName, NULL, @filename, @storedName, @size, @createdAt);
-                SELECT last_insert_rowid();
+                VALUES ('file', @senderId, @senderName, NULL, @filename, @storedName, @size, @createdAt)
+                RETURNING id, kind, sender_id, sender_name, text, filename, stored_name, size, deleted, pinned_at, created_at;
                 """;
             cmd.Parameters.AddWithValue("@senderId", senderId);
             cmd.Parameters.AddWithValue("@senderName", senderName);
@@ -147,8 +149,14 @@ public sealed class FerryDatabase : IDisposable
             cmd.Parameters.AddWithValue("@size", size);
             cmd.Parameters.AddWithValue("@createdAt", createdAt);
 
-            var id = (long)cmd.ExecuteScalar()!;
-            return GetMessage(id)!;
+            FerryMessageRecord row;
+            using (var reader = cmd.ExecuteReader())
+            {
+                if (!reader.Read()) throw new InvalidOperationException("File insert returned no row.");
+                row = ReadRecord(reader);
+            }
+            transaction.Commit();
+            return row;
         }
     }
 
@@ -194,66 +202,61 @@ public sealed class FerryDatabase : IDisposable
     {
         lock (_lock)
         {
-            var list = new List<FerryMessageRecord>();
+            return ReadPins();
+        }
+    }
+
+    private List<FerryMessageRecord> ReadPins(SqliteTransaction? transaction = null)
+    {
+        var list = new List<FerryMessageRecord>();
+        using var cmd = _connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            SELECT id, kind, sender_id, sender_name, text, filename, stored_name, size, deleted, pinned_at, created_at
+            FROM messages WHERE pinned_at IS NOT NULL ORDER BY pinned_at DESC, id DESC LIMIT 5;
+            """;
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(ReadRecord(reader));
+        }
+        return list;
+    }
+
+    public List<FerryMessageRecord>? SetPin(long id, bool pinned, long now)
+    {
+        lock (_lock)
+        {
+            using var transaction = _connection.BeginTransaction();
             using var cmd = _connection.CreateCommand();
-            cmd.CommandText = """
-                SELECT id, kind, sender_id, sender_name, text, filename, stored_name, size, deleted, pinned_at, created_at
-                FROM messages WHERE pinned_at IS NOT NULL ORDER BY pinned_at DESC, id DESC LIMIT 5;
-                """;
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read())
+            cmd.Transaction = transaction;
+            cmd.CommandText = pinned
+                ? """
+                    UPDATE messages
+                    SET pinned_at = MAX(@now, (SELECT COALESCE(MAX(pinned_at), 0) + 1 FROM messages))
+                    WHERE id = @id;
+                    """
+                : "UPDATE messages SET pinned_at = NULL WHERE id = @id;";
+            cmd.Parameters.AddWithValue("@id", id);
+            if (pinned) cmd.Parameters.AddWithValue("@now", now);
+            if (cmd.ExecuteNonQuery() == 0) return null;
+
+            if (pinned)
             {
-                list.Add(ReadRecord(reader));
+                cmd.Parameters.Clear();
+                cmd.CommandText = """
+                    UPDATE messages SET pinned_at = NULL
+                    WHERE id IN (
+                        SELECT id FROM messages WHERE pinned_at IS NOT NULL
+                        ORDER BY pinned_at DESC, id DESC LIMIT -1 OFFSET 5
+                    );
+                    """;
+                cmd.ExecuteNonQuery();
             }
-            return list;
-        }
-    }
 
-    public long? GetMaxPinnedAt()
-    {
-        lock (_lock)
-        {
-            using var cmd = _connection.CreateCommand();
-            cmd.CommandText = "SELECT MAX(pinned_at) FROM messages WHERE pinned_at IS NOT NULL;";
-            var val = cmd.ExecuteScalar();
-            if (val == null || val is DBNull) return null;
-            return Convert.ToInt64(val);
-        }
-    }
-
-    public void SetPinnedAt(long id, long pinnedAt)
-    {
-        lock (_lock)
-        {
-            using var cmd = _connection.CreateCommand();
-            cmd.CommandText = "UPDATE messages SET pinned_at = @pinnedAt WHERE id = @id;";
-            cmd.Parameters.AddWithValue("@pinnedAt", pinnedAt);
-            cmd.Parameters.AddWithValue("@id", id);
-            cmd.ExecuteNonQuery();
-        }
-    }
-
-    public void ClearPinnedAt(long id)
-    {
-        lock (_lock)
-        {
-            using var cmd = _connection.CreateCommand();
-            cmd.CommandText = "UPDATE messages SET pinned_at = NULL WHERE id = @id;";
-            cmd.Parameters.AddWithValue("@id", id);
-            cmd.ExecuteNonQuery();
-        }
-    }
-
-    public void ClearOldestPin()
-    {
-        lock (_lock)
-        {
-            using var cmd = _connection.CreateCommand();
-            cmd.CommandText = """
-                UPDATE messages SET pinned_at = NULL
-                WHERE id = (SELECT id FROM messages WHERE pinned_at IS NOT NULL ORDER BY pinned_at ASC, id ASC LIMIT 1);
-                """;
-            cmd.ExecuteNonQuery();
+            var pins = ReadPins(transaction);
+            transaction.Commit();
+            return pins;
         }
     }
 

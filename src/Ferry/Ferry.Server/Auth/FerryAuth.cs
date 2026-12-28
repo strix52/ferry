@@ -115,8 +115,8 @@ public sealed class FerryAuth
                 CreatedAt = _config.CreatedAt != 0 ? _config.CreatedAt : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 RotatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             };
-            _config = rotated;
             SaveAuthConfig(rotated);
+            _config = rotated;
             return rotated;
         }
     }
@@ -147,21 +147,58 @@ public sealed class FerryAuth
         return "";
     }
 
-    public bool IsAuthorized(HttpContext context)
+    internal static bool CanBypassToken(HttpContext context)
     {
-        if (IsLoopback(context.Connection.RemoteIpAddress))
+        if (!IsLoopback(context.Connection.RemoteIpAddress))
+        {
+            return false;
+        }
+
+        var host = context.Request.Host;
+        if (host.Value is not { } authority)
+        {
+            return false;
+        }
+
+        var hostname = host.Host;
+        if (!string.Equals(hostname, "localhost", StringComparison.OrdinalIgnoreCase) &&
+            hostname is not ("127.0.0.1" or "[::1]"))
+        {
+            return false;
+        }
+
+        if (authority.Length != hostname.Length && host.Port is not (>= 0 and <= 65535))
+        {
+            return false;
+        }
+
+        if (!context.Request.Headers.TryGetValue("Origin", out var origins))
         {
             return true;
         }
 
-        var incomingToken = TokenFrom(context.Request);
+        if (origins.Count != 1 || origins[0] is not { } origin)
+        {
+            return false;
+        }
+
+        return string.Equals(origin, $"http://{authority}", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(origin, $"https://{authority}", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public bool IsAuthorized(HttpContext context) =>
+        CanBypassToken(context) || HasValidToken(context.Request, Config);
+
+    internal static bool HasValidToken(HttpRequest request, AuthConfig config)
+    {
+        var incomingToken = TokenFrom(request);
         if (string.IsNullOrEmpty(incomingToken))
         {
             return false;
         }
 
         var incomingBytes = Encoding.UTF8.GetBytes(incomingToken);
-        var expectedBytes = Encoding.UTF8.GetBytes(Config.Token);
+        var expectedBytes = Encoding.UTF8.GetBytes(config.Token);
 
         if (incomingBytes.Length != expectedBytes.Length)
         {
@@ -206,14 +243,17 @@ public sealed class FerryAuth
         return ips.OrderBy(Rank).ToList();
     }
 
-    public PublicInfoDto GetPublicInfo(int port, bool includeToken)
+    public PublicInfoDto GetPublicInfo(int port, bool includeToken) =>
+        GetPublicInfo(port, includeToken, Config);
+
+    internal static PublicInfoDto GetPublicInfo(int port, bool includeToken, AuthConfig config)
     {
         var ips = GetLanIps();
         var urls = ips.Select(ip => $"http://{ip}:{port}").ToList();
 
-        string WithToken(string u) => includeToken ? $"{u}?token={Uri.EscapeDataString(Config.Token)}" : u;
+        string WithToken(string u) => includeToken ? $"{u}?token={Uri.EscapeDataString(config.Token)}" : u;
 
-        var primary = urls.Count > 0 ? WithToken(urls[0]) : null;
+        var primary = includeToken && urls.Count > 0 ? WithToken(urls[0]) : null;
 
         return new PublicInfoDto(
             Port: port,
@@ -223,8 +263,8 @@ public sealed class FerryAuth
             Auth: new PublicInfoAuthDto(
                 Required: true,
                 Paired: includeToken,
-                CreatedAt: Config.CreatedAt,
-                RotatedAt: Config.RotatedAt
+                CreatedAt: config.CreatedAt,
+                RotatedAt: config.RotatedAt
             )
         );
     }
