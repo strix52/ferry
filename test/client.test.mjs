@@ -233,7 +233,7 @@ test("sending clears only the sent text and keeps a replacement whole", async ()
 });
 
 // Runs the socket code from app.js against fake sockets.
-function loadSocket({ isLocalhost = false, paired = false } = {}) {
+function loadSocket({ hostname = "192.168.1.10", paired = false } = {}) {
   const start = appSource.indexOf("async function checkPairing(");
   const end = appSource.indexOf("// ---- input UX ----");
   assert.ok(start >= 0 && end > start, "could not locate socket section in public/app.js");
@@ -245,17 +245,21 @@ function loadSocket({ isLocalhost = false, paired = false } = {}) {
   }
   const noop = () => {};
   const ctx = {
-    sockets, isLocalhost, loads: 0, notices: 0,
-    WebSocket: FakeSocket, URLSearchParams, location: { protocol: "http:", host: "192.168.1.10:8787" },
+    sockets, loads: 0, notices: 0,
+    WebSocket: FakeSocket, URLSearchParams, URL, Headers,
+    location: { protocol: "http:", host: `${hostname}:8787`, hostname, href: `http://${hostname}:8787/` },
     document: { visibilityState: "visible" }, localStorage: { getItem: () => ctx.stored },
     stored: "", AUTH_KEY: "a", authToken: "old", device: { id: "d", name: "n" },
     currentWs: null, reconnectTimer: null, reconnectAttempts: 0, rotatingAuth: false,
-    authQuery: () => `token=${ctx.authToken}`, reconnectDelay: () => 0,
-    apiJson: async () => ({ auth: { paired } }),
+    reconnectDelay: () => 0,
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ auth: { paired } }) }),
     showAuthRequired: () => { ctx.notices++; }, clearAuthRequired: noop,
     loadHistory: async () => { ctx.loads++; }, loadPins: async () => {},
     clearReconnectTimer: noop, setConn: noop, setTimeout: noop,
   };
+  const localhost = appSource.match(/^const isLocalhost = .*$/m)[0];
+  const auth = appSource.slice(appSource.indexOf("function icon("), appSource.indexOf("function renderReminder("));
+  vm.runInNewContext(localhost + "\n" + auth, ctx);
   vm.runInNewContext(appSource.slice(start, end), ctx);
   return ctx;
 }
@@ -294,6 +298,61 @@ test("reconnecting uses a token saved by another tab", () => {
   assert.match(app.sockets[0].url, /token=new/);
 });
 
+test("pairing checks discard replies for a changed token or an open socket", async () => {
+  for (const reconnect of [false, true]) {
+    const app = loadSocket();
+    let finish;
+    app.apiJson = () => new Promise((resolve) => { finish = resolve; });
+    const pairing = app.checkPairing();
+
+    if (reconnect) {
+      app.connectWS();
+      const socket = app.sockets[0];
+      socket.readyState = app.WebSocket.OPEN;
+      socket.onopen();
+    } else {
+      app.stored = "new";
+    }
+    finish({ auth: { paired: false } });
+    await pairing;
+    assert.equal(app.notices, 0, reconnect ? "socket opened" : "token changed");
+  }
+});
+
+test("HTTP requests use a token saved by another tab", async () => {
+  const app = loadSocket();
+  app.stored = "new";
+  app.fetch = async (url, { headers }) => {
+    assert.equal(headers.get("X-Ferry-Token"), "new");
+    return { ok: true, status: 200 };
+  };
+  await app.apiFetch("/api/messages");
+});
+
+test("queued uploads use a token saved by another tab", () => {
+  const app = loadSocket();
+  const file = { name: "notes.txt" };
+  const entry = { status: "waiting", file };
+  Object.assign(app, {
+    stored: "new", uploadQueue: [entry], uploadRunning: false,
+    renderUploadQueue: () => {},
+    XMLHttpRequest: class {
+      upload = {};
+      headers = new Headers();
+      open(method, url) { this.url = new URL(url, app.location.href); }
+      setRequestHeader(name, value) { this.headers.set(name, value); }
+      send(body) { this.body = body; }
+    },
+  });
+  const start = appSource.indexOf("function processUploadQueue(");
+  const end = appSource.indexOf("function removeQueuedUpload(");
+  vm.runInNewContext(appSource.slice(start, end), app);
+  app.processUploadQueue();
+  assert.equal(entry.xhr.url.searchParams.get("token"), "new");
+  assert.equal(entry.xhr.headers.get("X-Ferry-Token"), "new");
+  assert.equal(entry.xhr.body, file);
+});
+
 test("no socket opens with the old token during a rotation", () => {
   const app = loadSocket();
   app.rotatingAuth = true;
@@ -302,10 +361,10 @@ test("no socket opens with the old token during a rotation", () => {
 });
 
 test("a rotation asks a phone to pair again but not the laptop's own page", () => {
-  for (const [isLocalhost, notices] of [[false, 1], [true, 0]]) {
-    const app = loadSocket({ isLocalhost });
+  for (const [hostname, notices] of [["192.168.1.10", 1], ["localhost", 0], ["127.0.0.1", 0], ["[::1]", 0]]) {
+    const app = loadSocket({ hostname });
     app.connectWS();
     app.sockets[0].onmessage({ data: '{"type":"auth","action":"rotated"}' });
-    assert.equal(app.notices, notices);
+    assert.equal(app.notices, notices, hostname);
   }
 });

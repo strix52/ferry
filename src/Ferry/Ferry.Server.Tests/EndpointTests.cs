@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.WebSockets;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -163,28 +164,111 @@ public sealed class EndpointTests : IAsyncLifetime
     [Fact]
     public async Task ConcurrentPosts_ReachSocketsInDatabaseOrder()
     {
-        var socket = new TestSocket();
+        await AssertConcurrentMessagesInOrder(upload: false);
+    }
+
+    [Fact]
+    public async Task ConcurrentUploads_PublishStorageWithEachMessage()
+    {
+        await AssertConcurrentMessagesInOrder(upload: true);
+    }
+
+    private async Task AssertConcurrentMessagesInOrder(bool upload)
+    {
+        using var socket = new TestSocket();
         var session = Connect(socket);
         await ExpectFrame(socket, "presence");
-        const int senders = 8, posts = 100;
-        using var start = new Barrier(senders);
-        var sending = Task.WhenAll(Enumerable.Range(0, senders).Select(_ => Task.Factory.StartNew(() =>
-        {
-            start.SignalAndWait(_deadline.Token);
-            for (var i = 0; i < posts; i++)
-            {
-                var request = Request("POST", "/api/messages");
-                request.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes("""{"text":"hello"}"""));
-                _endpoints.HandleRequestAsync(request).GetAwaiter().GetResult();
-            }
-        }, TaskCreationOptions.LongRunning)));
-
+        const int senders = 8, posts = 3, batches = 16;
         var ids = new List<long>();
-        while (ids.Count < senders * posts)
-            ids.Add((await ExpectFrame(socket, "message")).GetProperty("message").GetProperty("id").GetInt64());
-        await sending;
-        Assert.Equal(ids.Order(), ids);
-        socket.Dispose();
+        // Drain each batch before the next. Even uploads enqueue at most 48 frames per batch.
+        for (var batch = 0; batch < batches; batch++)
+        {
+            using var start = new Barrier(senders);
+            var sending = Task.WhenAll(Enumerable.Range(0, senders).Select(_ => Task.Factory.StartNew(async () =>
+            {
+                start.SignalAndWait(_deadline.Token);
+                for (var i = 0; i < posts; i++)
+                {
+                    var request = Request("POST", upload ? "/api/upload" : "/api/messages");
+                    request.Request.Body = new MemoryStream(upload ? [1] : """{"text":"hello"}"""u8.ToArray());
+                    await _endpoints.HandleRequestAsync(request);
+                    Assert.Equal(200, request.Response.StatusCode);
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap()));
+
+            await sending.WaitAsync(_deadline.Token);
+            for (var i = 0; i < senders * posts; i++)
+            {
+                ids.Add((await ExpectFrame(socket, "message")).GetProperty("message").GetProperty("id").GetInt64());
+                if (upload)
+                {
+                    var storage = (await ExpectFrame(socket, "storage")).GetProperty("storage");
+                    Assert.Equal(ids.Count, storage.GetProperty("fileCount").GetInt64());
+                }
+            }
+        }
+        Assert.Equal(_db.ListMessages().Select(row => row.Id).Order(), ids);
+        await _hub.DisposeAsync();
+        await session.WaitAsync(_deadline.Token);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeleteAndCleanup_WaitForPendingMessageBroadcast(bool cleanup)
+    {
+        using var socket = new TestSocket();
+        var session = Connect(socket);
+        await ExpectFrame(socket, "presence");
+
+        var file = _db.InsertFileMessage("sender", "Laptop", "old.txt", "old.txt", 1, 0);
+        var id = cleanup ? file.Id : file.Id + 1;
+        var post = Request("POST", "/api/messages");
+        post.Request.Body = new MemoryStream("""{"text":"hello"}"""u8.ToArray());
+        var remove = cleanup ? Request("POST", "/api/cleanup") : Request("DELETE", "/api/messages");
+        remove.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(cleanup ? """{"days":1}""" : $$"""{"ids":[{{id}}]}"""));
+
+        // Hold the hub gate so the post can insert its row but cannot queue its frame yet.
+        var hubGate = typeof(FerryWebSocketHub).GetField("_lock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_hub)!;
+        var postDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var removeDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var posting = StartRequest(post, postDone);
+        var removing = StartRequest(remove, removeDone);
+        bool inserted, waiting, stillVisible;
+        lock (hubGate)
+        {
+            posting.Start();
+            inserted = SpinWait.SpinUntil(() => _db.GetMessage(file.Id + 1) != null, TimeSpan.FromSeconds(5));
+
+            removing.Start();
+            waiting = SpinWait.SpinUntil(() =>
+                (removing.ThreadState & ThreadState.WaitSleepJoin) != 0 || removeDone.Task.IsCompleted, TimeSpan.FromSeconds(5));
+            stillVisible = _db.GetMessage(id) is { Deleted: false };
+        }
+
+        await Task.WhenAll(postDone.Task, removeDone.Task).WaitAsync(_deadline.Token);
+        Assert.True(inserted);
+        Assert.True(waiting);
+        Assert.True(stillVisible, "The row changed before the pending message frame was queued.");
+        Assert.Equal(200, post.Response.StatusCode);
+        Assert.Equal(200, remove.Response.StatusCode);
+        await ExpectFrame(socket, "message");
+        Assert.Equal(1, (await ExpectFrame(socket, "cleanup")).GetProperty("removed").GetInt32());
+        await _hub.DisposeAsync();
+        await session.WaitAsync(_deadline.Token);
+
+        Thread StartRequest(DefaultHttpContext request, TaskCompletionSource done) => new(() =>
+        {
+            try
+            {
+                _endpoints.HandleRequestAsync(request).GetAwaiter().GetResult();
+                done.SetResult();
+            }
+            catch (Exception ex)
+            {
+                done.SetException(ex);
+            }
+        }) { IsBackground = true };
     }
 
     [Fact]

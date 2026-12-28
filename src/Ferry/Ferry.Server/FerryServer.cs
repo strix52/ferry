@@ -1,10 +1,14 @@
+using System.Net;
+using System.Net.Sockets;
 using Ferry.Server.Auth;
 using Ferry.Server.Data;
 using Ferry.Server.Endpoints;
 using Ferry.Server.WebSockets;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Transport.Sockets;
 using Microsoft.AspNetCore.WebSockets;
 using Microsoft.Extensions.Logging;
 
@@ -47,6 +51,8 @@ public sealed class FerryServerInstance : IAsyncDisposable
         var builder = WebApplication.CreateBuilder();
 
         builder.WebHost.ConfigureKestrel(options => ConfigureKestrel(options, config));
+        if (OperatingSystem.IsWindows())
+            builder.WebHost.UseSockets(options => options.CreateBoundListenSocket = CreateBoundListenSocket);
 
         builder.Logging.ClearProviders();
 
@@ -61,8 +67,44 @@ public sealed class FerryServerInstance : IAsyncDisposable
 
         app.Run(endpoints.HandleRequestAsync);
 
-        await app.StartAsync(ct);
-        return new FerryServerInstance(app, db, auth, hub, config.Port);
+        var server = new FerryServerInstance(app, db, auth, hub, config.Port);
+        try
+        {
+            await app.StartAsync(ct);
+            return server;
+        }
+        catch
+        {
+            await server.DisposeAsync();
+            throw;
+        }
+    }
+
+    internal static Socket CreateBoundListenSocket(EndPoint endpoint)
+    {
+        if (endpoint is not IPEndPoint ipEndpoint)
+            return SocketTransportOptions.CreateDefaultBoundListenSocket(endpoint);
+
+        var socket = new Socket(ipEndpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+        try
+        {
+            socket.ExclusiveAddressUse = true;
+            if (ipEndpoint.Address.Equals(IPAddress.IPv6Any))
+                socket.DualMode = true;
+            socket.Bind(endpoint);
+            return socket;
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AccessDenied)
+        {
+            socket.Dispose();
+            // Kestrel treats other socket errors as an unavailable address family.
+            throw new AddressInUseException($"Failed to bind to {endpoint}.", ex);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
     }
 
     internal static void ConfigureKestrel(KestrelServerOptions options, FerryServerConfig config)

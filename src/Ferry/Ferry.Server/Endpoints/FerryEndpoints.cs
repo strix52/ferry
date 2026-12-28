@@ -234,6 +234,7 @@ public sealed class FerryEndpoints
                             row = _db.InsertFileMessage(senderId, senderName, safeName, storedName, bytes, now);
                             committed = true;
                             _hub.Broadcast(new { type = "message", message = row.ToDto() });
+                            _hub.Broadcast(new { type = "storage", storage = _db.GetStorageStats(_storageLimitBytes) });
                         }
                     }
                     finally
@@ -241,7 +242,6 @@ public sealed class FerryEndpoints
                         if (created && !committed) File.Delete(destPath);
                     }
 
-                    _hub.Broadcast(new { type = "storage", storage = _db.GetStorageStats(_storageLimitBytes) });
                     await SendJsonAsync(context, 200, new { ok = true, id = row.Id });
                 }
                 catch (Exception)
@@ -478,19 +478,22 @@ public sealed class FerryEndpoints
                 }
 
                 var deleteFiles = doc.RootElement.TryGetProperty("deleteFiles", out var dfProp) && dfProp.GetBoolean();
-                var result = _db.DeleteMessages(idList, deleteFiles);
-
-                if (result.Deleted > 0)
+                DeleteMessagesResult result;
+                lock (_publishLock)
                 {
-                    _hub.Broadcast(new { type = "cleanup", removed = result.Deleted });
-                }
-                if (result.TouchedPins)
-                {
-                    _hub.Broadcast(new { type = "pins", pins = _db.ListPins().Select(m => m.ToDto()).ToList() });
-                }
-                if (result.TouchedFiles)
-                {
-                    _hub.Broadcast(new { type = "storage", storage = _db.GetStorageStats(_storageLimitBytes) });
+                    result = _db.DeleteMessages(idList, deleteFiles);
+                    if (result.Deleted > 0)
+                    {
+                        _hub.Broadcast(new { type = "cleanup", removed = result.Deleted });
+                    }
+                    if (result.TouchedPins)
+                    {
+                        _hub.Broadcast(new { type = "pins", pins = _db.ListPins().Select(m => m.ToDto()).ToList() });
+                    }
+                    if (result.TouchedFiles)
+                    {
+                        _hub.Broadcast(new { type = "storage", storage = _db.GetStorageStats(_storageLimitBytes) });
+                    }
                 }
 
                 await SendJsonAsync(context, 200, new
@@ -539,10 +542,13 @@ public sealed class FerryEndpoints
                 }
 
                 var cutoff = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - (long)(days * 86400000.0);
-                var result = _db.TombstoneFileMessagesBefore(cutoff);
-
-                _hub.Broadcast(new { type = "cleanup", removed = result.Removed });
-                _hub.Broadcast(new { type = "storage", storage = _db.GetStorageStats(_storageLimitBytes) });
+                CleanupResult result;
+                lock (_publishLock)
+                {
+                    result = _db.TombstoneFileMessagesBefore(cutoff);
+                    _hub.Broadcast(new { type = "cleanup", removed = result.Removed });
+                    _hub.Broadcast(new { type = "storage", storage = _db.GetStorageStats(_storageLimitBytes) });
+                }
 
                 await SendJsonAsync(context, 200, new { ok = true, removed = result.Removed, freedBytes = result.FreedBytes });
                 return;
