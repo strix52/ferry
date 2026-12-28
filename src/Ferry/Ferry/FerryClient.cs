@@ -10,6 +10,10 @@ namespace Ferry;
 // Loopback needs no pairing token: the server bypasses auth for 127.0.0.1.
 public sealed partial class FerryClient : IDisposable
 {
+    // Text is capped at 1 MB, but JSON escaping can make a character six times
+    // longer. Anything past this is not a Ferry message.
+    internal const int MaxSocketMessageBytes = 16 * 1024 * 1024;
+
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
 
     public FerryClient(Action<string>? log = null, string? baseAddress = null)
@@ -184,13 +188,19 @@ public sealed partial class FerryClient : IDisposable
         await _ws.ConnectAsync(new Uri($"{scheme}://{host}/ws?{query}"), ct);
         _log("ws connected");
         if (onConnected is not null) await onConnected();
-        var buffer = new byte[64 * 1024];
+        var reader = new WebSocketMessageReader(_ws, MaxSocketMessageBytes);
         while (!ct.IsCancellationRequested && _ws.State == WebSocketState.Open)
         {
-            var result = await _ws.ReceiveAsync(buffer, ct);
-            if (result.MessageType == WebSocketMessageType.Close) break;
-            if (result.MessageType != WebSocketMessageType.Text) continue;
-            var payload = Encoding.UTF8.GetString(buffer, 0, result.Count);
+            var (messageType, payload) = await reader.ReadAsync(ct);
+            if (messageType == WebSocketMessageType.Close) break;
+            if (messageType != WebSocketMessageType.Text) continue;
+            if (payload is null)
+            {
+                // Too long to read, but something did change.
+                _log("ws message over the size limit");
+                await onChanged();
+                continue;
+            }
             try
             {
                 using var doc = JsonDocument.Parse(payload);
