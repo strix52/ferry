@@ -231,3 +231,81 @@ test("sending clears only the sent text and keeps a replacement whole", async ()
   assert.equal(await sendWhileEditing((type) => type(0, "Hello again")), "Hello again");
   assert.equal(await sendWhileEditing((type) => { type(5, ""); type(0, "Hello again"); }), "Hello again");
 });
+
+// Runs the socket code from app.js against fake sockets.
+function loadSocket({ isLocalhost = false, paired = false } = {}) {
+  const start = appSource.indexOf("async function checkPairing(");
+  const end = appSource.indexOf("// ---- input UX ----");
+  assert.ok(start >= 0 && end > start, "could not locate socket section in public/app.js");
+  const sockets = [];
+  class FakeSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    constructor(url) { this.url = url; this.readyState = 0; sockets.push(this); }
+  }
+  const noop = () => {};
+  const ctx = {
+    sockets, isLocalhost, loads: 0, notices: 0,
+    WebSocket: FakeSocket, URLSearchParams, location: { protocol: "http:", host: "192.168.1.10:8787" },
+    document: { visibilityState: "visible" }, localStorage: { getItem: () => ctx.stored },
+    stored: "", AUTH_KEY: "a", authToken: "old", device: { id: "d", name: "n" },
+    currentWs: null, reconnectTimer: null, reconnectAttempts: 0, rotatingAuth: false,
+    authQuery: () => `token=${ctx.authToken}`, reconnectDelay: () => 0,
+    apiJson: async () => ({ auth: { paired } }),
+    showAuthRequired: () => { ctx.notices++; }, clearAuthRequired: noop,
+    loadHistory: async () => { ctx.loads++; }, loadPins: async () => {},
+    clearReconnectTimer: noop, setConn: noop, setTimeout: noop,
+  };
+  vm.runInNewContext(appSource.slice(start, end), ctx);
+  return ctx;
+}
+
+test("the first socket to open always catches up on history", () => {
+  const app = loadSocket();
+  app.document.visibilityState = "hidden";
+  app.connectWS();
+  assert.equal(app.sockets.length, 0);
+  app.document.visibilityState = "visible";
+  app.connectWS();
+  app.sockets[0].onopen();
+  assert.equal(app.loads, 1);
+});
+
+test("a refused socket asks for pairing, an unreachable or dropped one does not", async () => {
+  const run = async (options, opens) => {
+    const app = loadSocket(options);
+    if (options.offline) app.apiJson = async () => { throw new Error("network"); };
+    app.connectWS();
+    if (opens) app.sockets[0].onopen();
+    app.sockets[0].onclose();
+    await new Promise(setImmediate);
+    return app.notices;
+  };
+  assert.equal(await run({}, false), 1);
+  assert.equal(await run({ offline: true }, false), 0);
+  assert.equal(await run({ paired: true }, false), 0);
+  assert.equal(await run({}, true), 0);
+});
+
+test("reconnecting uses a token saved by another tab", () => {
+  const app = loadSocket();
+  app.stored = "new";
+  app.connectWS();
+  assert.match(app.sockets[0].url, /token=new/);
+});
+
+test("no socket opens with the old token during a rotation", () => {
+  const app = loadSocket();
+  app.rotatingAuth = true;
+  app.connectWS();
+  assert.equal(app.sockets.length, 0);
+});
+
+test("a rotation asks a phone to pair again but not the laptop's own page", () => {
+  for (const [isLocalhost, notices] of [[false, 1], [true, 0]]) {
+    const app = loadSocket({ isLocalhost });
+    app.connectWS();
+    app.sockets[0].onmessage({ data: '{"type":"auth","action":"rotated"}' });
+    assert.equal(app.notices, notices);
+  }
+});

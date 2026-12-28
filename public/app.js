@@ -1114,6 +1114,15 @@ function reconnectWS() {
   }
 }
 
+async function checkPairing() {
+  try {
+    const info = await apiJson("/api/info");
+    if (!info.auth) return;
+    if (info.auth.paired) clearAuthRequired();
+    else showAuthRequired();
+  } catch {}
+}
+
 function connectWS() {
   clearReconnectTimer();
   // During rotation the old token is about to die; rotateSharedToken reconnects.
@@ -1122,6 +1131,8 @@ function connectWS() {
     return;
   }
 
+  // Another tab may have scanned a newer QR.
+  authToken = localStorage.getItem(AUTH_KEY) || authToken;
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const qs = authQuery();
   const params = new URLSearchParams(qs);
@@ -1129,7 +1140,9 @@ function connectWS() {
   params.set("senderName", device.name);
   const ws = new WebSocket(`${proto}://${location.host}/ws?${params}`);
   currentWs = ws;
+  let opened = false;
   ws.onopen = () => {
+    opened = true;
     if (ws !== currentWs) return;
     reconnectAttempts = 0;
     setConn(true);
@@ -1149,7 +1162,8 @@ function connectWS() {
     else if (data.type === "cleanup") loadHistory().catch(() => {});
     else if (data.type === "presence") renderPresence(data.presence || []);
     else if (data.type === "auth") {
-      if (!rotatingAuth) showAuthRequired();
+      // The laptop's own page needs no token, so a rotation does not affect it.
+      if (!rotatingAuth && !isLocalhost) showAuthRequired();
     }
   };
   ws.onclose = () => {
@@ -1157,6 +1171,8 @@ function connectWS() {
     currentWs = null;
     setConn(false);
     if (rotatingAuth) return;
+    // A refused token looks the same as an unreachable laptop, so ask which it is.
+    if (!opened) checkPairing();
     reconnectAttempts++;
     if (document.visibilityState === "visible") {
       reconnectTimer = setTimeout(connectWS, reconnectDelay());

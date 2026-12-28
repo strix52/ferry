@@ -24,6 +24,8 @@ public sealed class FerryEndpoints
     private readonly FerryWebSocketHub _hub;
     private readonly FerryServerConfig _config;
     private readonly long _storageLimitBytes;
+    // Held across a write and its broadcast, so clients get changes in database order.
+    private readonly object _publishLock = new();
 
     public FerryEndpoints(FerryDatabase db, FerryAuth auth, FerryWebSocketHub hub, FerryServerConfig config)
     {
@@ -128,9 +130,12 @@ public sealed class FerryEndpoints
                 if (senderName.Length > 40) senderName = senderName[..40];
 
                 var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                var row = _db.InsertTextMessage(senderId, senderName, text, now);
-                var dto = row.ToDto();
-                _hub.Broadcast(new { type = "message", message = dto });
+                FerryMessageRecord row;
+                lock (_publishLock)
+                {
+                    row = _db.InsertTextMessage(senderId, senderName, text, now);
+                    _hub.Broadcast(new { type = "message", message = row.ToDto() });
+                }
                 await SendJsonAsync(context, 200, new { ok = true, id = row.Id });
                 return;
             }
@@ -159,15 +164,19 @@ public sealed class FerryEndpoints
                 using var doc = await JsonDocument.ParseAsync(context.Request.Body);
                 var pinned = doc.RootElement.TryGetProperty("pinned", out var pProp) && pProp.GetBoolean();
 
-                var pins = _db.SetPin(id, pinned, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                if (pins == null)
+                List<FerryMessageDto>? updatedPins;
+                lock (_publishLock)
+                {
+                    updatedPins = _db.SetPin(id, pinned, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+                        ?.Select(m => m.ToDto()).ToList();
+                    if (updatedPins != null) _hub.Broadcast(new { type = "pins", pins = updatedPins });
+                }
+                if (updatedPins == null)
                 {
                     await SendErrorAsync(context, 404, "not found");
                     return;
                 }
 
-                var updatedPins = pins.Select(m => m.ToDto()).ToList();
-                _hub.Broadcast(new { type = "pins", pins = updatedPins });
                 await SendJsonAsync(context, 200, new { ok = true, pins = updatedPins });
                 return;
             }
@@ -220,16 +229,18 @@ public sealed class FerryEndpoints
                             bytes = fs.Length;
                         }
                         context.RequestAborted.ThrowIfCancellationRequested();
-                        row = _db.InsertFileMessage(senderId, senderName, safeName, storedName, bytes, now);
-                        committed = true;
+                        lock (_publishLock)
+                        {
+                            row = _db.InsertFileMessage(senderId, senderName, safeName, storedName, bytes, now);
+                            committed = true;
+                            _hub.Broadcast(new { type = "message", message = row.ToDto() });
+                        }
                     }
                     finally
                     {
                         if (created && !committed) File.Delete(destPath);
                     }
 
-                    var dto = row.ToDto();
-                    _hub.Broadcast(new { type = "message", message = dto });
                     _hub.Broadcast(new { type = "storage", storage = _db.GetStorageStats(_storageLimitBytes) });
                     await SendJsonAsync(context, 200, new { ok = true, id = row.Id });
                 }
@@ -379,11 +390,7 @@ public sealed class FerryEndpoints
 
                 try
                 {
-                    Process.Start(new ProcessStartInfo
-                    {
-                        FileName = filePath,
-                        UseShellExecute = true
-                    });
+                    OpenFile(filePath);
                 }
                 catch (Exception ex)
                 {
@@ -551,6 +558,20 @@ public sealed class FerryEndpoints
             {
                 await SendErrorAsync(context, 500, "request failed");
             }
+        }
+    }
+
+    private static void OpenFile(string filePath)
+    {
+        const int noAssociatedApp = 1155;
+        try
+        {
+            Process.Start(new ProcessStartInfo { FileName = filePath, UseShellExecute = true });
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == noAssociatedApp)
+        {
+            // Let the user choose an app instead of doing nothing.
+            Process.Start(new ProcessStartInfo { FileName = filePath, Verb = "openas", UseShellExecute = true });
         }
     }
 

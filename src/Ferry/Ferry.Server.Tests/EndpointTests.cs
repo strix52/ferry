@@ -76,14 +76,15 @@ public sealed class EndpointTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task InterruptedUpload_RemovesPartialFile(bool cancel)
+    [InlineData("fail")]
+    [InlineData("cancel")]
+    [InlineData("cancel after the last byte")]
+    public async Task InterruptedUpload_RemovesPartialFile(string how)
     {
         using var abort = CancellationTokenSource.CreateLinkedTokenSource(_deadline.Token);
         var request = Request("POST", "/api/upload");
         request.RequestAborted = abort.Token;
-        request.Request.Body = new InterruptedUploadBody(cancel ? abort : null);
+        request.Request.Body = new InterruptedUploadBody(how == "fail" ? null : abort, throws: how != "cancel after the last byte");
 
         await _endpoints.HandleRequestAsync(request);
 
@@ -128,7 +129,7 @@ public sealed class EndpointTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task FailedPinRequest_DoesNotEvictAnExistingPin()
+    public async Task FailedEviction_RollsBackTheNewPin()
     {
         for (var i = 0; i < 5; i++)
         {
@@ -136,16 +137,16 @@ public sealed class EndpointTests : IAsyncLifetime
             _db.SetPin(row.Id, pinned: true, now: i);
         }
         var before = _db.ListPins();
-        var rejected = _db.InsertTextMessage("sender", "Laptop", "reject this pin", 10);
+        var rejected = _db.InsertTextMessage("sender", "Laptop", "sixth pin", 10);
         using (var connection = new SqliteConnection($"Data Source={Path.Combine(_tempDir, "flow.db")};Pooling=False"))
         {
             connection.Open();
             using var command = connection.CreateCommand();
             command.CommandText = """
-                CREATE TRIGGER reject_pin BEFORE UPDATE OF pinned_at ON messages
-                WHEN NEW.text = 'reject this pin'
+                CREATE TRIGGER reject_eviction BEFORE UPDATE OF pinned_at ON messages
+                WHEN OLD.pinned_at IS NOT NULL AND NEW.pinned_at IS NULL
                 BEGIN
-                    SELECT RAISE(ABORT, 'pin rejected');
+                    SELECT RAISE(ABORT, 'eviction rejected');
                 END;
                 """;
             command.ExecuteNonQuery();
@@ -157,6 +158,33 @@ public sealed class EndpointTests : IAsyncLifetime
 
         Assert.Equal(500, request.Response.StatusCode);
         Assert.Equal(before, _db.ListPins());
+    }
+
+    [Fact]
+    public async Task ConcurrentPosts_ReachSocketsInDatabaseOrder()
+    {
+        var socket = new TestSocket();
+        var session = Connect(socket);
+        await ExpectFrame(socket, "presence");
+        const int senders = 8, posts = 100;
+        using var start = new Barrier(senders);
+        var sending = Task.WhenAll(Enumerable.Range(0, senders).Select(_ => Task.Factory.StartNew(() =>
+        {
+            start.SignalAndWait(_deadline.Token);
+            for (var i = 0; i < posts; i++)
+            {
+                var request = Request("POST", "/api/messages");
+                request.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes("""{"text":"hello"}"""));
+                _endpoints.HandleRequestAsync(request).GetAwaiter().GetResult();
+            }
+        }, TaskCreationOptions.LongRunning)));
+
+        var ids = new List<long>();
+        while (ids.Count < senders * posts)
+            ids.Add((await ExpectFrame(socket, "message")).GetProperty("message").GetProperty("id").GetInt64());
+        await sending;
+        Assert.Equal(ids.Order(), ids);
+        socket.Dispose();
     }
 
     [Fact]
@@ -316,12 +344,13 @@ public sealed class EndpointTests : IAsyncLifetime
         return document.RootElement.Clone();
     }
 
-    private sealed class InterruptedUploadBody(CancellationTokenSource? abort) : MemoryStream
+    private sealed class InterruptedUploadBody(CancellationTokenSource? abort, bool throws) : MemoryStream
     {
         public override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
         {
             await destination.WriteAsync(new byte[] { 1, 2, 3 }, cancellationToken);
             abort?.Cancel();
+            if (!throws) return;
             cancellationToken.ThrowIfCancellationRequested();
             throw new IOException("Upload interrupted.");
         }
