@@ -160,7 +160,7 @@ class App{
   /* default names read as "your phone"; a name the owner typed stands alone */
   who(d){const n=this.S.names[d];return n===(d==='L'?'laptop':'phone')?'your '+n:n}
   Who(d){const n=this.S.names[d];return n[0].toUpperCase()+n.slice(1)}
-  say(t,undo){clearTimeout(this.nt);const n=$('.note',this.root);n.innerHTML=`<span dir="auto">${esc(t)}</span>${undo?`<button class="act" data-do="undopin">Undo</button>`:''}`;this.undo=undo;n.hidden=false;this.live(t);this.nt=setTimeout(()=>n.hidden=true,undo?6000:4500)}
+  say(t,undo){clearTimeout(this.nt);const n=$('.note',this.root),f=n.parentElement;n.innerHTML=`<span dir="auto">${esc(t)}</span>${undo?`<button class="act" data-do="undopin">Undo</button>`:''}`;this.undo=undo;n.hidden=false;this.live(t);if(f)f.style.zIndex=this.vi?'40':'';this.nt=setTimeout(()=>{n.hidden=true;if(f)f.style.zIndex=''},undo?6000:4500)}
   later(){if(!this.due)this.due=requestAnimationFrame(()=>{this.due=0;this.render()})}
   changed(){this.stale=true;this.later()}
   /* fresh start: everything in S is known; only ids in `unseen` are new */

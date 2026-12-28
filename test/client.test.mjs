@@ -1483,3 +1483,52 @@ test("a hidden page takes no pictures of videos until it is seen", async () => {
   assert.match(host.S.items[0].src, /^blob:/);
   host.destroy();
 });
+
+test("a video that cannot play says so above the open viewer", async () => {
+  const env = loadEnv({ manualTimers: true });
+  const note = { hidden: true, innerHTML: "", parentElement: { style: {} } };
+  const q = { img: { replaceWith() {} }, ".play": { remove() {} }, ".film": { remove() {} } };
+  const over = { querySelector: (s) => (s === ".pic" ? { querySelector: (k) => q[k] || null } : null) };
+  env.ctx.document.createElement = (tag) => {
+    const el = {
+      tagName: String(tag).toUpperCase(), style: {}, attrs: {}, isConnected: false,
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      focus() {},
+    };
+    if (tag === "video") {
+      Object.defineProperty(el, "src", {
+        set() { this.isConnected = true; queueMicrotask(() => this.onerror && this.onerror()); },
+      });
+    }
+    return el;
+  };
+  const item = { id: "9", kind: "video", name: "clip.mp4", from: "L", src: "blob:x" };
+  const ui = Object.assign(Object.create(env.ctx.Ferry.App.prototype), {
+    dev: "P",
+    S: { items: [item] },
+    shown: new Set(["9"]),
+    root: { querySelector: (s) => (s === ".note" ? note : null) },
+    over,
+    vi: { id: "9", file: "9" },
+    io: { film: () => "/api/download/9" },
+    live() {},
+    vdraw() {},
+  });
+  ui.film();
+  await new Promise((r) => queueMicrotask(r));
+  assert.equal(note.hidden, false);
+  assert.match(note.innerHTML, /Could not play this video here\. Save it to watch it\./);
+  assert.equal(note.parentElement.style.zIndex, "40");
+
+  note.hidden = true;
+  note.innerHTML = "";
+  note.parentElement.style.zIndex = "";
+  ui.io.film = () => undefined;
+  ui.film();
+  assert.match(note.innerHTML, /Could not play this video here\. Save it to watch it\./);
+  assert.equal(note.parentElement.style.zIndex, "40");
+
+  ui.vi = null;
+  ui.say("Saved");
+  assert.equal(note.parentElement.style.zIndex, "");
+});
