@@ -48,6 +48,7 @@ public partial class MainWindow : Window
     private SettingsWindow? _settingsWindow;
     private MediaWindow? _mediaWindow;
     private Point _dragStartPoint;
+    private volatile int _press;
     private FerryMessage? _dragCandidate;
     private IReadOnlyList<FerryMessage> _allMessages = Array.Empty<FerryMessage>();
     private string _filterTerm = string.Empty;
@@ -900,6 +901,7 @@ public partial class MainWindow : Window
     private void ThreadList_PreviewMouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
         _dragStartPoint = e.GetPosition(this);
+        _press++;
         var item = ItemUnder(e.OriginalSource as DependencyObject);
         _dragCandidate = item?.DataContext as FerryMessage;
     }
@@ -916,42 +918,66 @@ public partial class MainWindow : Window
         {
             var candidate = _dragCandidate;
             _dragCandidate = null;
-            StartDragOut(candidate);
+            _ = StartDragOutAsync(candidate);
         }
     }
 
-    private void StartDragOut(FerryMessage m)
+    private async Task StartDragOutAsync(FerryMessage m)
     {
         if (m.Deleted) return;
 
+        // The copy can outlast the gesture. A newer press must not revive it.
+        var press = _press;
+        var button = SystemParameters.SwapButtons ? VK_RBUTTON : VK_LBUTTON;
+        bool StillDragging() => press == _press && GetAsyncKeyState(button) < 0;
+
+        // Otherwise the list selects every row the pointer crosses meanwhile.
+        ThreadList.ReleaseMouseCapture();
+
+        string? exportPath = null;
+        var dropped = false;
         try
         {
-            string exportPath;
             if (m.IsText)
             {
-                var filename = $"Ferry message {DateTimeOffset.FromUnixTimeMilliseconds(m.CreatedAt).ToLocalTime():yyyy-MM-dd-HH-mm}.txt";
-                exportPath = Path.Combine(Path.GetTempPath(), filename);
-                File.WriteAllText(exportPath, m.Text ?? "", Encoding.UTF8);
+                exportPath = _sessionFiles.NewPath(
+                    $"Ferry message {DateTimeOffset.FromUnixTimeMilliseconds(m.CreatedAt).ToLocalTime():yyyy-MM-dd-HH-mm}.txt");
+                await File.WriteAllTextAsync(exportPath, m.Text ?? "", Encoding.UTF8);
             }
             else
             {
-                var filename = m.Filename ?? "file";
-                exportPath = Path.Combine(Path.GetTempPath(), filename);
-                // Download directly to temp file synchronously for drag out
-                _client.ExportTempFile(m.Id, exportPath);
+                if (Application.Current is not App app || !app.TryGetLocalFilePath(m.Id, out var stored))
+                {
+                    FlashStatus("File unavailable.");
+                    return;
+                }
+                // A copy, not a hard link: the drop target may edit what it gets.
+                var copyPath = exportPath = _sessionFiles.NewPath(m.Filename);
+                if (!await Task.Run(() => SessionFiles.CopyAsync(stored, copyPath, StillDragging))) return;
             }
 
-            if (File.Exists(exportPath))
-            {
-                var data = new DataObject(DataFormats.FileDrop, new[] { exportPath });
-                DragDrop.DoDragDrop(ThreadList, data, DragDropEffects.Copy);
-            }
+            if (!StillDragging()) return;
+            var data = new DataObject(DataFormats.FileDrop, new[] { exportPath });
+            dropped = DragDrop.DoDragDrop(ThreadList, data, DragDropEffects.Copy) != DragDropEffects.None;
         }
         catch (Exception ex)
         {
             App.Log($"Drag out failed: {ex.Message}");
         }
+        finally
+        {
+            // A target can still be reading a dropped file, so that one stays
+            // until a later start cleans up this session.
+            if (!dropped && exportPath is not null) SessionFiles.Remove(exportPath);
+        }
     }
+
+    private const int VK_LBUTTON = 0x01;
+    private const int VK_RBUTTON = 0x02;
+
+    // The live state. WPF's own is only as fresh as the last input message.
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int key);
 
     private DateTime _statusHoldUntil;
 

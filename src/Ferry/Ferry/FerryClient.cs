@@ -89,15 +89,6 @@ public sealed partial class FerryClient : IDisposable
         await net.CopyToAsync(fs, ct);
     }
 
-    public void ExportTempFile(int id, string destPath)
-    {
-        using var res = _http.GetAsync($"/api/download/{id}").GetAwaiter().GetResult();
-        res.EnsureSuccessStatusCode();
-        using var net = res.Content.ReadAsStream();
-        using var fs = File.Create(destPath);
-        net.CopyTo(fs);
-    }
-
     public async Task SendMessageAsync(string text, string senderId, string senderName, CancellationToken ct = default)
     {
         using var content = new StringContent(
