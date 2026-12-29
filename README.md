@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/header-light.png">
-    <img src="assets/header-light.png" width="880" alt="Ferry — A tiny local bridge for notes and files between your laptop and phone.">
+    <img src="assets/header-light.png" width="880" alt="Ferry: a tiny local bridge for notes and files between your laptop and phone.">
   </picture>
 </p>
 
@@ -18,18 +18,18 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/preview-laptop-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/preview-laptop-light.png">
-    <img src="assets/preview-laptop-light.png" width="600" alt="Ferry on Windows showing pinned items, the composer, and sent counterfoils on the left, and received photo, PDF, and note tickets on the right">
+    <img src="assets/preview-laptop-light.png" width="600" alt="Ferry on Windows showing pinned items, the composer, and sent items on the left, and a received photo, PDF, and notes on the right">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/preview-phone-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/preview-phone-light.png">
-    <img src="assets/preview-phone-light.png" width="192" alt="The same Ferry thread open in a phone browser showing received notes, a photo, a link, sent stubs, and pinned items">
+    <img src="assets/preview-phone-light.png" width="192" alt="The same Ferry thread open in a phone browser showing received notes, a photo, a link, sent items, and pinned items">
   </picture>
 </p>
 
 Ferry gives your own devices one shared thread on your local network. Drop in a note, photo, PDF, APK, or other file, and it shows up on the other screen without an account or cloud upload.
 
-The laptop runs the server; the phone opens a browser tab. One C# executable hosts Kestrel in-process inside a thin WPF window that shows the same web page through Microsoft Edge WebView2, backed by one SQLite database and uploaded files on your own disk.
+The laptop runs the server; the phone opens a browser tab. One C# executable runs the server (Kestrel) and a WPF window that shows the same web page through Microsoft Edge WebView2. Messages are stored in one SQLite database, and files stay on your own disk.
 
 > **Personal beta.** Ferry covers daily LAN transfers. It is an unsigned, LAN-only utility, not a hardened internet service. Use it only on a network you trust.
 
@@ -67,7 +67,7 @@ override both.
 
 | Area | What Ferry does |
 | --- | --- |
-| Thread | Split view on a wide Windows window (sent counterfoils on the left, received tickets on the right) and one chronological stream on narrow windows and phones. |
+| Thread | Split view on a wide Windows window (sent items on the left, received items on the right) and one chronological stream on narrow windows and phones. |
 | Notes & links | Send text, codes, and links; copy with one click or `Ctrl+C`; pin up to 5 items to the top strip; search by text or filename (`Ctrl+F`). |
 | Files & folders | Drag and drop files, paste clipboard images or files, or send whole folders (up to 1 GB per file). Save, open, show in folder, copy local path on Windows, or open on the laptop from the phone. Multi-select to copy, save, or delete items together. |
 | Media | Inline photo thumbnails, video stills, an All Media gallery grouped by day (photos, videos, and PDFs), and a zoomable viewer with in-page video playback. |

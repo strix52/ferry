@@ -3,25 +3,31 @@
 ## 0.18.0
 
 - Replaced both the Windows and phone interfaces with one shared web interface served from
-  `public/`. Wide Windows windows show sent counterfoils on the left and received tickets on
+  `public/`. Wide Windows windows show sent items on the left and received items on
   the right; narrow windows and phones show one chronological stream.
 - Switched the Windows desktop window to a thin WPF shell hosting the shared page through
   Microsoft Edge WebView2. The view suspends after 30 seconds hidden and disposes after
   30 minutes idle while Kestrel keeps serving. When WebView2 is missing or crashes repeatedly,
   Ferry shows a fallback panel with a download or reload button and **Open in browser**.
 - Added search (`Ctrl+F` on Windows, search icon on phone), multi-select actions (copy, save,
-  delete), client-extracted video stills, in-page video playback in the viewer, and an All Media
+  delete), video stills, in-page video playback in the viewer, and an All Media
   gallery grouped by day for photos, videos, and PDFs.
 - Added the new app mark, phone web manifest and icons, and taskbar-aware dark and light tray
   icons.
 - Updated the tray menu to **Show Ferry**, **Connect phone** (opens Settings with the pairing QR
   code, replacing the separate 30-second QR popup), **Send clipboard**, and **Exit**. Added the
   `Ctrl+Alt+V` global shortcut to send clipboard text, images, or copied files from anywhere.
-- Fixed server event ordering, single-instance enforcement per user and port, full WebSocket
-  frame reads, duplicate uploads after a lost HTTP response, replaced pairing codes staying
-  unpaired until a new phone connects, scoped file cleanup to the exact files shown, opening
-  files with no default app, Private-network firewall rules in the Windows installer, and Start
-  menu shortcut repair for Windows notifications.
+- Only one Ferry runs per Windows user and port.
+- Messages reach every device in the order the server saved them, and long WebSocket messages
+  are read whole.
+- Retrying an upload after a lost response no longer creates a duplicate.
+- Replacing the pairing code disconnects devices that use the old code at once. Settings then
+  shows the phone as not paired until one connects with the new code.
+- Storage cleanup deletes only the files listed in the preview.
+- Opening a file with no default app shows the Windows app picker.
+- The firewall rule from the source installer covers Private and Public networks. It covered
+  Public networks only.
+- The Start menu shortcut is repaired when Windows notifications cannot use it.
 - Existing message history (`flow.db`), stored files, `ferryctl` commands, and the browser/server
   HTTP and WebSocket protocol stay compatible on upgrade.
 - Added automated client, WebView2 host, and visual design-match tests.
