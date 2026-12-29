@@ -262,7 +262,7 @@ class App{
     else if(this.attach){this.attach=false;this.pinK=null;this.render();$('.plus',this.root)?.focus()}
     else if(this.asking===ALL){this.asking=null;this.barK=null;this.aim='[data-do=manydel]';this.render()}
     else if(this.sel.size){this.sel.clear();this.render()}
-    else if(this.open!=null||this.asking!=null){const id=this.asking??this.open;this.asking=this.open=null;this.render();this.nodes.get('i'+id)?.focus({preventScroll:true})}
+    else if(this.open!=null||this.asking!=null){const id=this.asking??this.open,op=this.open;this.asking=this.open=null;this.pop=op;this.render();this.pop=null;this.nodes.get('i'+id)?.focus({preventScroll:true})}
     else if(this.q!==null||this.mode!=='list')this.home();
     else return false;
     return true;
@@ -387,9 +387,9 @@ class App{
 
   /* ----- list ----- */
   rows(){
-    const items=this.visible,old=new Map(),box=this.root.getBoundingClientRect(),goal=this.goal,on=this.ready&&!goal,still=this.scroll.scrollTop>4&&on?this.spot():null,stillB=this.bookEl?.scrollTop>4&&on?this.spot(this.stubs,this.bookEl):null;this.goal=null;
+    const items=this.visible,old=new Map(),box=this.root.getBoundingClientRect(),goal=this.goal,on=this.ready&&!goal,still=this.scroll.scrollTop>4&&on?this.spot():null,stillB=this.bookEl?.scrollTop>4&&on?this.spot(this.stubs,this.bookEl):null,pop=this.pop;this.goal=null;this.pop=null;
     if(this.nodes.size)for(const[k,n]of this.nodes){const r=n.getBoundingClientRect();if(r.bottom>box.top&&r.top<box.bottom)old.set(k,[r.top,n.parentNode,r.bottom])}
-    for(const n of this.nodes.values()){n.glide?.cancel();n.glide=null}
+    for(const n of this.nodes.values()){n.glide?.cancel();n.glide=null;n.tip?.cancel();n.tip=null}
     this.lead=this.q?null:items.find(i=>i.from!==this.dev&&!i.gone)?.id;
     let want=[],book=[];const put=(to,i,f)=>{if(i.d!==to.day){to.day=i.d;to.push(['d'+(to===book?'s':'')+i.d,null,i.d])}to.push(['i'+i.id,i,f])};
     const fr=this.q!==null?[]:items.filter(i=>this.fresh.has(i.id)),last=fr.at(-1)?.id;let cut=false;
@@ -410,15 +410,17 @@ class App{
     const born=[];this.lay(this.list,want,born);if(this.stubs)this.lay(this.stubs,book,born);this.rove();
     this.measure(this.list);if(still)this.goSpot(still);
     if(this.stubs){this.measure(this.stubs);if(stillB)this.goSpot(stillB,this.bookEl)}
+    if(pop&&this.open===pop)this.nodes.get('i'+pop)?.scrollIntoView({block:'nearest'});
     /* a tap that was on its way when the list moved must not hit what slid under it */
     if(born.length&&this.ready){this.was=[...old].map(([k,o])=>[k,o[0],o[2]]);this.wasAt=performance.now()}
     if(!calm()&&this.ready&&this.q===null){
       let slid=false;
-      if(!still)for(const[k,[y,par]]of old){
+      if(!still||pop)for(const[k,[y,par]]of old){
         const n=this.nodes.get(k);if(!n)continue;
         if(par!==n.parentNode){if(n.parentNode===this.stubs)n.glide=n.animate([{transform:'translateY(-100%)'},{transform:'none'}],{duration:180,easing:CUT});continue}
-        const dy=y-n.getBoundingClientRect().top;if(Math.abs(dy)>1&&Math.abs(dy)<900)slid=true,n.glide=n.animate([{transform:`translateY(${dy}px)`},{transform:'none'}],{duration:200,easing:CUT});
+        const dy=y-n.getBoundingClientRect().top;if(Math.abs(dy)>1&&Math.abs(dy)<900)slid=true,n.glide=n.animate([{transform:`translateY(${dy}px)`},{transform:'none'}],{duration:pop?160:200,easing:CUT});
       }
+      if(pop&&this.open===pop){const n=this.nodes.get('i'+pop),m=n&&$('.more,.stubmore',n);if(m){const a=n.tip=m.animate([{clipPath:'inset(0 0 100% 0)'},{clipPath:'inset(0 0 0 0)'}],{duration:160,easing:CUT});a.onfinish=()=>{if(n.tip===a)n.tip=null}}}
       const dir=this.dev==='L'?1:-1,W=this.scroll.clientWidth;let c=0;
       for(const[n,i]of born){
         /* rows that come back (unfolding) show only when the rows below have made room */
@@ -792,7 +794,7 @@ class App{
       case'pinsopen':this.pinsOpen=!this.pinsOpen;this.attach=false;this.pinK=null;this.render();this.tight();break;
       case'files':$('.f1',this.root).click();break;case'photos':$('.f2',this.root).click();break;case'dir':$('.f3',this.root).click();break;
       case'pendyes':if(!this.pend.busy)this.push(this.pend.fs,this.pend.folder);break;case'pendno':this.pend=null;this.render();break;
-      case'more':{const o=this.open===id;this.open=o?null:id;this.asking=null;this.free=null;if(!e.detail)this.aim=o?sel4(id):`${sel4(id)} .more .act,${sel4(id)} .stubmore .act`;this.render();if(!o)this.nodes.get('i'+id)?.scrollIntoView({block:'nearest'});break}
+      case'more':{const o=this.open===id;this.open=o?null:id;this.asking=null;this.free=null;if(!e.detail)this.aim=o?sel4(id):`${sel4(id)} .more .act,${sel4(id)} .stubmore .act`;this.pop=id;this.render();this.pop=null;break}
       case'full':{const f=this.full.has(id);f?this.full.delete(id):this.full.add(id);this.render();if(f)this.nodes.get('i'+id)?.scrollIntoView({block:'nearest'});break}
       case'delyes':this.remove([id],this.keepFile);break;
       case'delno':this.asking=null;this.aim=sel4(id);this.render();break;
