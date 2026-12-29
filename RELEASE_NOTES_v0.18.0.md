@@ -19,7 +19,7 @@ Ferry 0.18.0 replaces both the Windows and phone screens with one shared ticket-
 - Replacing the pairing code disconnects devices that use the old code at once. Settings then shows the phone as not paired until one connects with the new code.
 - Storage cleanup deletes only the files listed in the preview.
 - Opening a file with no default app shows the Windows app picker.
-- The firewall rule from the source installer covers Private and Public networks. It covered Public networks only.
+- The firewall rule from the source installer covers Private and Public networks. Earlier versions covered Public networks only.
 - The Start menu shortcut is repaired when Windows notifications cannot use it.
 
 ## Install or upgrade

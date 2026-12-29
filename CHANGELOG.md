@@ -25,8 +25,8 @@
   shows the phone as not paired until one connects with the new code.
 - Storage cleanup deletes only the files listed in the preview.
 - Opening a file with no default app shows the Windows app picker.
-- The firewall rule from the source installer covers Private and Public networks. It covered
-  Public networks only.
+- The firewall rule from the source installer covers Private and Public networks.
+  Earlier versions covered Public networks only.
 - The Start menu shortcut is repaired when Windows notifications cannot use it.
 - Existing message history (`flow.db`), stored files, `ferryctl` commands, and the browser/server
   HTTP and WebSocket protocol stay compatible on upgrade.
