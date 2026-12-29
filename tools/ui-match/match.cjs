@@ -330,6 +330,7 @@ async function settle(page) {
     imgs.forEach(i => { i.loading = 'eager'; i.decoding = 'sync'; });
     if (document.fonts && document.fonts.ready) await document.fonts.ready;
     await Promise.all(imgs.map(img => img.decode ? img.decode().catch(() => {}) : Promise.resolve()));
+    for (const a of document.getAnimations()) { try { a.finish(); } catch (e) { a.cancel(); } } /* script animations */
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
   });
 }
