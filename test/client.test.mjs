@@ -1067,7 +1067,7 @@ test("host ops round-trip over chrome.webview, handle events, timeout, and sync 
     ferryHost: {
       v: 1,
       device: { id: "win-1", name: "Laptop" },
-      version: "0.17.0",
+      version: "0.18.0",
       keyTaken: false,
       serverFailed: false,
       theme: "dark",
@@ -1079,7 +1079,7 @@ test("host ops round-trip over chrome.webview, handle events, timeout, and sync 
   });
   const { host, app } = env.createHost();
   assert.equal(host.dev, "L");
-  assert.equal(host.S.version, "0.17.0");
+  assert.equal(host.S.version, "0.18.0");
   host.attach(app);
   await new Promise(setImmediate);
 
@@ -1189,7 +1189,7 @@ test("host ops time out after 30 s except saveas dialog", async () => {
     url: "http://127.0.0.1:8787/",
     withWebview: true,
     manualTimers: true,
-    ferryHost: { v: 1, device: { id: "win-1", name: "Laptop" }, version: "0.17.0", keyTaken: false, serverFailed: false, theme: null },
+    ferryHost: { v: 1, device: { id: "win-1", name: "Laptop" }, version: "0.18.0", keyTaken: false, serverFailed: false, theme: null },
   });
   const { host } = env.createHost();
 

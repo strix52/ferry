@@ -1,5 +1,5 @@
 param(
-  [string]$Version = '0.17.0',
+  [string]$Version = '0.18.0',
   [string]$OutputRoot = (Join-Path $PSScriptRoot '..\artifacts\releases')
 )
 

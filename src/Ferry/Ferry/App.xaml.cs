@@ -240,7 +240,7 @@ public partial class App : Application
             return plus > 0 ? info[..plus] : info;
         }
         var ver = Assembly.GetExecutingAssembly().GetName().Version;
-        return ver is null ? "0.17.0" : $"{ver.Major}.{ver.Minor}.{ver.Build}";
+        return ver is null ? "0.18.0" : $"{ver.Major}.{ver.Minor}.{ver.Build}";
     }
 
     public static void Log(string message)

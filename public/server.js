@@ -1,6 +1,6 @@
 'use strict';
 (() => {
-  const VERSION = '0.17.0';
+  const VERSION = '0.18.0';
   const MAX_FILE_BYTES = 1024 * 1024 * 1024; // 1 GiB
   const DELETE_CHUNK = 1000;
   const HOST_TIMEOUT_MS = 30000;

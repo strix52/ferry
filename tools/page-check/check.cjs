@@ -117,7 +117,7 @@ async function main() {
       window.__ferryHost = {
         v: 1,
         device: { id: 'laptop-e2e', name: 'Laptop' },
-        version: '0.17.0',
+        version: '0.18.0',
         keyTaken: false,
         serverFailed: false,
         theme: 'dark',
